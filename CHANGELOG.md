@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix a `NullReferenceException` in sub-orchestration failure tracing when the failure carries no details, such as when the sub-orchestration is terminated, which left the parent orchestration retrying its work item indefinitely ([#852](https://github.com/microsoft/durabletask-dotnet/issues/852)).
 - Isolate incoming payload hydration failures to the failed delivery, preserving the shared work-item stream and unrelated in-flight work ([#825](https://github.com/microsoft/durabletask-dotnet/issues/825)).
 - Avoid allocating outcome-observation continuations for already-successful gRPC client responses while preserving transport-failure tracking and channel recreation.
 - Validate all eligible externalized payload sizes before uploading any field of an orchestration response or entity batch, including nested carryover and rewind history. Deterministic size failures now precede hypothetical upload failures and cause no uploads or partial token substitutions ([#820](https://github.com/microsoft/durabletask-dotnet/issues/820)).

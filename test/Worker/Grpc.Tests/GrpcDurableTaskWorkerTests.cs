@@ -605,6 +605,41 @@ public class GrpcDurableTaskWorkerTests
     }
 
     [Fact]
+    public void EmitTraceActivitiesForNewEvents_WithActivityListener_SubOrchestrationFailedWithoutFailureDetails_EmitsErrorActivity()
+    {
+        // Arrange
+        List<Activity> activities = [];
+        using ActivityListener listener = new()
+        {
+            ShouldListenTo = source => source.Name == "Microsoft.DurableTask",
+            Sample = (ref ActivityCreationOptions<ActivityContext> options) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        P.WorkItem workItem = CreateOrchestratorWorkItem();
+
+        // A terminated sub-orchestration reports its failure without failure details.
+        P.HistoryEvent failedEvent = new()
+        {
+            SubOrchestrationInstanceFailed = new P.SubOrchestrationInstanceFailedEvent { TaskScheduledId = 2 },
+        };
+
+        // Act
+        Action act = () => TraceHelper.EmitTraceActivitiesForNewEvents(
+            workItem.OrchestratorRequest.InstanceId,
+            "TestOrchestration",
+            workItem.OrchestratorRequest.PastEvents,
+            [failedEvent]);
+
+        // Assert
+        act.Should().NotThrow();
+        Activity activity = activities.Should().ContainSingle().Subject;
+        activity.OperationName.Should().Be("orchestration:FirstSub");
+        activity.Status.Should().Be(System.Diagnostics.ActivityStatusCode.Error);
+        activity.StatusDescription.Should().Be("Unspecified sub-orchestration failure");
+    }
+
+    [Fact]
     public void EmitTraceActivitiesForNewEvents_WithoutCompletions_DoesNotEnumeratePastEvents()
     {
         // Arrange

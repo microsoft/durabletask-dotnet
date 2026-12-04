@@ -43,6 +43,7 @@ sealed partial class GrpcDurableTaskWorker
         readonly DTCore.IExceptionPropertiesProvider? exceptionPropertiesProvider;
         [Obsolete("Experimental")]
         readonly IOrchestrationFilter? orchestrationFilter;
+        int settlementReconnectAttempt;
 
         public Processor(GrpcDurableTaskWorker worker, TaskHubSidecarServiceClient client, IOrchestrationFilter? orchestrationFilter = null, IExceptionPropertiesProvider? exceptionPropertiesProvider = null)
         {
@@ -74,8 +75,12 @@ sealed partial class GrpcDurableTaskWorker
                 try
                 {
                     using AsyncServerStreamingCall<P.WorkItem> stream = await this.ConnectAsync(cancellation);
-                    await this.ProcessWorkItemsAsync(
+                    using WorkItemStreamRecovery? recovery = this.worker.grpcOptions.ReconnectOnUnconfirmedAbandonment
+                        ? new(SettlementDrainTimeout)
+                        : null;
+                    WorkItemStreamOutcome outcome = await this.ProcessWorkItemsAsync(
                         stream,
+                        recovery,
                         cancellation,
                         onFirstMessage: () =>
                         {
@@ -83,6 +88,11 @@ sealed partial class GrpcDurableTaskWorker
                             reconnectAttempt = 0;
                         },
                         onChannelLikelyPoisoned: () => channelLikelyPoisoned = true);
+                    if (outcome == WorkItemStreamOutcome.SettlementFailure)
+                    {
+                        // Pings confirm read connectivity, not that the backend can settle a delivery.
+                        reconnectAttempt = Math.Max(reconnectAttempt, Interlocked.Increment(ref this.settlementReconnectAttempt) - 1);
+                    }
                 }
                 catch (RpcException) when (cancellation.IsCancellationRequested)
                 {
@@ -378,8 +388,9 @@ sealed partial class GrpcDurableTaskWorker
             return interval >= maxOffset ? maxDeadlineUtc : now.Add(interval);
         }
 
-        async Task ProcessWorkItemsAsync(
+        async Task<WorkItemStreamOutcome> ProcessWorkItemsAsync(
             AsyncServerStreamingCall<P.WorkItem> stream,
+            WorkItemStreamRecovery? recovery,
             CancellationToken cancellation,
             Action? onFirstMessage = null,
             Action? onChannelLikelyPoisoned = null)
@@ -391,30 +402,26 @@ sealed partial class GrpcDurableTaskWorker
 
             // Catch delivery failures inside the iterator; a faulted ReadAllAsync cannot be resumed.
             // A false transport read still ends this stream permanently.
-            using WorkItemStreamRecovery recovery = new(SettlementDrainTimeout);
             WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
-                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, ct),
+                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, recovery, cancellation, ct),
                 silentDisconnectTimeout,
                 workItem => this.DispatchWorkItem(workItem, recovery, cancellation),
                 onFirstMessage,
                 cancellation,
-                recoveryCancellation: recovery.ReadCancellation);
+                recoveryCancellation: recovery?.ReadCancellation ?? default);
 
             switch (result.Outcome)
             {
-                case WorkItemStreamOutcome.Shutdown:
-                    return;
-
                 case WorkItemStreamOutcome.SettlementFailure:
                     this.Logger.ReconnectingAfterAbandonmentFailure();
-                    return;
+                    break;
 
                 case WorkItemStreamOutcome.SilentDisconnect:
                     // Stream stopped producing messages (including health pings) for longer than the
                     // configured window. Treat as a poisoned channel.
                     this.Logger.ConnectionTimeout();
                     onChannelLikelyPoisoned?.Invoke();
-                    return;
+                    break;
 
                 case WorkItemStreamOutcome.GracefulDrain:
                     // Canonical signal sent by the backend during a graceful drain (HTTP/2 GOAWAY +
@@ -432,17 +439,29 @@ sealed partial class GrpcDurableTaskWorker
                         onChannelLikelyPoisoned?.Invoke();
                     }
 
-                    return;
+                    break;
             }
+
+            return result.Outcome;
         }
 
         async IAsyncEnumerable<P.WorkItem> ReadWorkItemsAsync(
             IAsyncStreamReader<P.WorkItem> reader,
             Action onMessageReceived,
+            WorkItemStreamRecovery? recovery,
+            CancellationToken shutdown,
             [EnumeratorCancellation] CancellationToken cancellation)
         {
             while (true)
             {
+                if (recovery is { IsDraining: true })
+                {
+                    // This is an intentional pause, not a silent disconnect. Don't start another
+                    // read (which could download payloads) or let the heartbeat timeout cut the drain short.
+                    using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(recovery.ReadCancellation, shutdown);
+                    await Task.Delay(Timeout.Infinite, stop.Token).ConfigureAwait(false);
+                }
+
                 bool hasNext;
                 try
                 {
@@ -502,7 +521,7 @@ sealed partial class GrpcDurableTaskWorker
             }
         }
 
-        void DispatchWorkItem(P.WorkItem workItem, WorkItemStreamRecovery recovery, CancellationToken cancellation)
+        void DispatchWorkItem(P.WorkItem workItem, WorkItemStreamRecovery? recovery, CancellationToken cancellation)
         {
             if (workItem.RequestCase == P.WorkItem.RequestOneofCase.OrchestratorRequest)
             {
@@ -595,12 +614,9 @@ sealed partial class GrpcDurableTaskWorker
             }
         }
 
-        void RunBackgroundTask(P.WorkItem workItem, Func<Task> handler, WorkItemStreamRecovery recovery, CancellationToken cancellation)
+        void RunBackgroundTask(P.WorkItem workItem, Func<Task> handler, WorkItemStreamRecovery? recovery, CancellationToken cancellation)
         {
-            if (!recovery.TryStartWorkItem())
-            {
-                return;
-            }
+            recovery?.StartWorkItem();
 
             if (workItem.ActivityRequest is not null)
             {
@@ -649,7 +665,7 @@ sealed partial class GrpcDurableTaskWorker
                 }
                 finally
                 {
-                    recovery.FinishWorkItem(requestRecovery);
+                    recovery?.FinishWorkItem(requestRecovery);
                 }
             });
         }
@@ -1312,6 +1328,14 @@ sealed partial class GrpcDurableTaskWorker
                 try
                 {
                     await action();
+
+                    // Only a successful completion or abandonment RPC clears settlement backoff.
+                    // In particular, a handler returning without sending a response is not a success.
+                    if (Volatile.Read(ref this.settlementReconnectAttempt) != 0)
+                    {
+                        Interlocked.Exchange(ref this.settlementReconnectAttempt, 0);
+                    }
+
                     return;
                 }
                 catch (RpcException ex) when (

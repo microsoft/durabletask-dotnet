@@ -10,26 +10,21 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
     readonly object gate = new();
     readonly CancellationTokenSource stopReading = new();
     int running;
-    bool draining;
+    volatile bool draining;
     bool closed;
 
     /// <summary>Gets the cancellation token for reads, not for work-item handlers.</summary>
     public CancellationToken ReadCancellation => this.stopReading.Token;
 
-    /// <summary>Registers a handler unless the stream is draining.</summary>
-    /// <returns>Whether to dispatch the delivery.</returns>
-    public bool TryStartWorkItem()
+    /// <summary>Gets a value indicating whether the reader should stop requesting new deliveries.</summary>
+    public bool IsDraining => this.draining;
+
+    /// <summary>Counts a delivery, including one returned by a read already in flight when draining began.</summary>
+    public void StartWorkItem()
     {
         lock (this.gate)
         {
-            if (this.draining || this.closed)
-            {
-                // Leave this delivery with the backend for release when the stream closes.
-                return false;
-            }
-
             this.running++;
-            return true;
         }
     }
 

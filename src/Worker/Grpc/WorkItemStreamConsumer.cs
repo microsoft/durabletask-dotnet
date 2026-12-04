@@ -100,8 +100,9 @@ internal static class WorkItemStreamConsumer
         // Arm once before reading so the initial gap before the first message is also bounded.
         ArmSilentDisconnectTimer();
 
-        using CancellationTokenSource tokenSource = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellation, timeoutSource.Token, recoveryCancellation);
+        using CancellationTokenSource tokenSource = recoveryCancellation.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, timeoutSource.Token, recoveryCancellation)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellation, timeoutSource.Token);
 
         bool firstMessageObserved = false;
 
@@ -124,7 +125,8 @@ internal static class WorkItemStreamConsumer
                 onItem(workItem);
             }
         }
-        catch (OperationCanceledException) when (tokenSource.IsCancellationRequested)
+        catch (OperationCanceledException) when (tokenSource.IsCancellationRequested
+            || recoveryCancellation.IsCancellationRequested || cancellation.IsCancellationRequested)
         {
             // Classify the local cancellation below.
         }

@@ -4,6 +4,10 @@ Commonly used types:
 - `GrpcDurableTaskWorker`
 - `GrpcDurableTaskWorkerOptions`
 
-If the worker cannot confirm that a failed delivery was abandoned, it stops starting work on that stream. It reconnects when the other handlers finish or after 30 seconds, whichever comes first. Reconnecting does not cancel those handlers: a long-running activity may overlap a redelivery and should be safe to run more than once. The backend decides which deliveries are still outstanding; the worker does not replay a delivery just because an RPC response was lost.
+Azure Durable Task Scheduler enables `GrpcDurableTaskWorkerOptions.ReconnectOnUnconfirmedAbandonment`. For other gRPC backends it defaults to `false`: enable it only if closing a stream releases its outstanding deliveries for redelivery and the backend rejects completions from a previous delivery.
+
+With recovery enabled, if the worker cannot confirm abandonment, it stops issuing reads but still processes a delivery returned by a read already in flight. It closes the stream when the handlers finish or after 30 seconds, whichever comes first. Repeated recovery attempts use exponential backoff with jitter until a completion or abandonment succeeds; health pings alone do not reset this backoff.
+
+Closing the stream does not cancel handlers. A long-running activity may overlap its redelivery and should be safe to run more than once. The backend decides which deliveries remain outstanding; the worker does not replay work locally because a response was lost.
 
 For more information, see https://github.com/microsoft/durabletask-dotnet

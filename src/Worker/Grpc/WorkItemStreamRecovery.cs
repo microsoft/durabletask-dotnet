@@ -11,6 +11,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
     readonly CancellationTokenSource stopReading = new();
     int running;
     volatile bool draining;
+    bool dispatchStopped;
     bool closed;
 
     /// <summary>Gets the cancellation token for reads, not for work-item handlers.</summary>
@@ -25,6 +26,16 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
         lock (this.gate)
         {
             this.running++;
+        }
+    }
+
+    /// <summary>Signals that the reader has handed off its last delivery and will not issue another read.</summary>
+    public void StopDispatching()
+    {
+        lock (this.gate)
+        {
+            this.dispatchStopped = true;
+            this.CancelIfDrained();
         }
     }
 
@@ -44,17 +55,10 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
             if (requestRecovery && !this.draining)
             {
                 this.draining = true;
-                if (this.running != 0)
-                {
-                    this.stopReading.CancelAfter(drainTimeout);
-                }
+                this.stopReading.CancelAfter(drainTimeout);
             }
 
-            if (this.draining && this.running == 0)
-            {
-                // Cancel the read, not the handlers, and don't run cancellation callbacks under the lock.
-                this.stopReading.CancelAfter(TimeSpan.Zero);
-            }
+            this.CancelIfDrained();
         }
     }
 
@@ -65,6 +69,15 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
         {
             this.closed = true;
             this.stopReading.Dispose();
+        }
+    }
+
+    void CancelIfDrained()
+    {
+        // A zero handler count is only final once the reader can no longer register a returned delivery.
+        if (this.dispatchStopped && this.running == 0)
+        {
+            this.stopReading.CancelAfter(TimeSpan.Zero);
         }
     }
 }

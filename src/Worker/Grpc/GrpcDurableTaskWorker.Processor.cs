@@ -456,6 +456,8 @@ sealed partial class GrpcDurableTaskWorker
             {
                 if (recovery is { IsDraining: true })
                 {
+                    recovery.StopDispatching();
+
                     // This is an intentional pause, not a silent disconnect. Don't start another
                     // read (which could download payloads) or let the heartbeat timeout cut the drain short.
                     using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(recovery.ReadCancellation, shutdown);

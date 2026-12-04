@@ -223,6 +223,7 @@ public class GrpcDurableTaskWorkerTests
         // Act
         recovery.FinishWorkItem(requestRecovery: true);
         Assert.True(recovery.IsDraining);
+        recovery.StopDispatching();
         recovery.FinishWorkItem(requestRecovery: true);
         Assert.False(recovery.ReadCancellation.IsCancellationRequested);
         recovery.FinishWorkItem(requestRecovery: false);
@@ -231,23 +232,37 @@ public class GrpcDurableTaskWorkerTests
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    [Fact]
-    public async Task StreamRecovery_HungHandlerDoesNotBlockReconnectAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StreamRecovery_DeadlineBoundsStalledReadOrHandlerAsync(bool stalledRead)
     {
         // Arrange
         using WorkItemStreamRecovery recovery = new(TimeSpan.Zero);
         recovery.StartWorkItem();
-        recovery.StartWorkItem();
+        if (!stalledRead)
+        {
+            recovery.StartWorkItem();
+        }
+
         TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = recovery.ReadCancellation.Register(() => closed.TrySetResult());
 
         // Act
         recovery.FinishWorkItem(requestRecovery: true);
+        if (!stalledRead)
+        {
+            recovery.StopDispatching();
+        }
+
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         recovery.Dispose();
 
-        // Assert: late failure on the old stream is harmless.
-        recovery.FinishWorkItem(requestRecovery: true);
+        // Assert: the deadline fired without the stalled participant, and a late failure is harmless.
+        if (!stalledRead)
+        {
+            recovery.FinishWorkItem(requestRecovery: true);
+        }
     }
 
     [Theory]
@@ -403,15 +418,15 @@ public class GrpcDurableTaskWorkerTests
     }
 
     [Fact]
-    public async Task Drain_DispatchesAlreadyPendingReadButDoesNotStartAnotherAsync()
+    public async Task Drain_LastHandlerFailsWhileReadIsPending_DrainsReturnedDeliveryAsync()
     {
-        // Arrange: one handler will request recovery while another is still running.
+        // Arrange: the failing handler is the only one registered when the read starts.
         using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
-        recovery.StartWorkItem();
         recovery.StartWorkItem();
         TaskCompletionSource readPending = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<P.WorkItem> delivery = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<string> completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<string> completing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<P.CompleteTaskResponse> ack = new(TaskCreationOptions.RunContinuationsAsynchronously);
         ScriptedWorkItemReader reader = new(async (index, ct) =>
         {
             Assert.Equal(1, index);
@@ -422,10 +437,10 @@ public class GrpcDurableTaskWorkerTests
             (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
             (_, _) => CreateServerStreamingCall(reader))
         {
-            UnaryResponse = (_, request, _) =>
+            UnaryResponse = async (_, request, options) =>
             {
-                completed.TrySetResult(Assert.IsType<P.ActivityResponse>(request).CompletionToken);
-                return Task.FromResult<object>(new P.CompleteTaskResponse());
+                completing.TrySetResult(Assert.IsType<P.ActivityResponse>(request).CompletionToken);
+                return await ack.Task.WaitAsync(options.CancellationToken);
             },
         };
         using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
@@ -440,12 +455,20 @@ public class GrpcDurableTaskWorkerTests
         await readPending.Task.WaitAsync(timeout.Token);
         recovery.FinishWorkItem(requestRecovery: true);
         delivery.SetResult(CreateRecoveryActivity("in-flight-read"));
-        string token = await completed.Task.WaitAsync(timeout.Token);
-        recovery.FinishWorkItem(requestRecovery: false);
 
-        // Assert
+        // Assert: the stream must stay open while the returned delivery is settling.
+        try
+        {
+            Assert.Same(completing.Task, await Task.WhenAny(completing.Task, processing).WaitAsync(timeout.Token));
+            Assert.Equal("in-flight-read", await completing.Task);
+            await Assert.ThrowsAsync<TimeoutException>(() => processing.WaitAsync(TimeSpan.FromMilliseconds(150)));
+        }
+        finally
+        {
+            ack.TrySetResult(new P.CompleteTaskResponse());
+        }
+
         Assert.Equal(WorkItemStreamOutcome.SettlementFailure, await processing.WaitAsync(timeout.Token));
-        Assert.Equal("in-flight-read", token);
         Assert.Equal(1, reader.ReadCount);
     }
 
@@ -491,8 +514,8 @@ public class GrpcDurableTaskWorkerTests
                     return CreateRecoveryActivity("failed");
                 }
 
-                await Task.Delay(Timeout.Infinite, ct);
-                throw new InvalidOperationException("Expected read cancellation.");
+                await Task.Delay(5, ct);
+                return new P.WorkItem { HealthPing = new P.HealthPing() };
             })))
         {
             UnaryResponse = (_, request, _) =>

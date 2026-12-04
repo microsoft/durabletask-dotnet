@@ -210,6 +210,191 @@ public class GrpcDurableTaskWorkerTests
     }
 
     [Fact]
+    public async Task StreamRecovery_DrainsOtherHandlersAndCoalescesFailuresAsync()
+    {
+        // Arrange
+        using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
+        Assert.True(recovery.TryStartWorkItem());
+        Assert.True(recovery.TryStartWorkItem());
+        Assert.True(recovery.TryStartWorkItem());
+        TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = recovery.ReadCancellation.Register(() => closed.TrySetResult());
+
+        // Act
+        recovery.FinishWorkItem(requestRecovery: true);
+        Assert.False(recovery.TryStartWorkItem());
+        recovery.FinishWorkItem(requestRecovery: true);
+        Assert.False(recovery.ReadCancellation.IsCancellationRequested);
+        recovery.FinishWorkItem(requestRecovery: false);
+
+        // Assert
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task StreamRecovery_HungHandlerDoesNotBlockReconnectAsync()
+    {
+        // Arrange
+        using WorkItemStreamRecovery recovery = new(TimeSpan.Zero);
+        Assert.True(recovery.TryStartWorkItem());
+        Assert.True(recovery.TryStartWorkItem());
+        TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = recovery.ReadCancellation.Register(() => closed.TrySetResult());
+
+        // Act
+        recovery.FinishWorkItem(requestRecovery: true);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        recovery.Dispose();
+
+        // Assert: late failure on the old stream is harmless.
+        recovery.FinishWorkItem(requestRecovery: true);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task ProcessorExecuteAsync_RedeliversAfterCompletionRetriesFailAsync(bool acceptAbandon, bool cancelAsRpc)
+    {
+        // Arrange: the backend releases a delivery only on accepted abandonment or stream disposal.
+        const int maxAttempts = 3;
+        P.WorkItem original = new()
+        {
+            CompletionToken = "first-delivery",
+            ActivityRequest = new P.ActivityRequest
+            {
+                Name = "MyActivity", TaskId = 42, Input = "42",
+                OrchestrationInstance = new P.OrchestrationInstance { InstanceId = "instance" },
+            },
+        };
+        ConcurrentQueue<P.WorkItem> available = new([original]);
+        int outstanding = 1;
+        int unavailable = 1;
+        int completionAttempts = 0;
+        int abandonAttempts = 0;
+        TaskCompletionSource pingDuringAbandon = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<P.ActivityResponse> completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void ReleaseOriginal()
+        {
+            if (Interlocked.Exchange(ref outstanding, 0) == 1)
+            {
+                P.WorkItem retry = original.Clone();
+                retry.CompletionToken = "redelivery";
+                available.Enqueue(retry);
+            }
+        }
+
+        ScriptedWorkerCallInvoker invoker = new(
+            (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
+            (streamNumber, _) =>
+            {
+                P.WorkItem current = null!;
+                Mock<IAsyncStreamReader<P.WorkItem>> reader = new();
+                reader.As<IDisposable>().Setup(r => r.Dispose()).Callback(() =>
+                {
+                    if (streamNumber == 1)
+                    {
+                        ReleaseOriginal();
+                    }
+                });
+                reader.SetupGet(r => r.Current).Returns(() => current);
+                reader.Setup(r => r.MoveNext(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
+                {
+                    if (!available.TryDequeue(out P.WorkItem? item))
+                    {
+                        try
+                        {
+                            await Task.Delay(5, ct);
+                        }
+                        catch (OperationCanceledException) when (cancelAsRpc)
+                        {
+                            throw new RpcException(new Status(StatusCode.Cancelled, "Read cancelled"));
+                        }
+
+                        item = new P.WorkItem { HealthPing = new P.HealthPing() };
+                        if (Volatile.Read(ref abandonAttempts) > 0)
+                        {
+                            pingDuringAbandon.TrySetResult();
+                        }
+                    }
+
+                    current = item;
+                    return true;
+                });
+                return CreateServerStreamingCall(reader.Object);
+            })
+        {
+            UnaryResponse = async (_, request, options) =>
+            {
+                if (request is P.ActivityResponse response)
+                {
+                    if (Volatile.Read(ref unavailable) == 1)
+                    {
+                        Interlocked.Increment(ref completionAttempts);
+                        throw new RpcException(new Status(StatusCode.Unavailable, "Completion unavailable"));
+                    }
+
+                    completed.TrySetResult(response);
+                    return new P.CompleteTaskResponse();
+                }
+
+                Assert.Equal(original.CompletionToken, Assert.IsType<P.AbandonActivityTaskRequest>(request).CompletionToken);
+                int attempt = Interlocked.Increment(ref abandonAttempts);
+                await pingDuringAbandon.Task.WaitAsync(options.CancellationToken);
+                if (!acceptAbandon && Volatile.Read(ref unavailable) == 1)
+                {
+                    if (attempt == maxAttempts)
+                    {
+                        Volatile.Write(ref unavailable, 0);
+                    }
+
+                    throw new RpcException(new Status(StatusCode.Unavailable, "Abandon unavailable"));
+                }
+
+                Volatile.Write(ref unavailable, 0);
+                ReleaseOriginal();
+                return new P.AbandonActivityTaskResponse();
+            },
+        };
+        GrpcDurableTaskWorkerOptions options = new();
+        options.Internal.TransientRetryMaxAttempts = maxAttempts;
+        options.Internal.TransientRetryBackoffBase = options.Internal.TransientRetryBackoffCap = TimeSpan.Zero;
+        options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        options.Internal.SilentDisconnectTimeout = TimeSpan.Zero;
+        using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
+        TestLogProvider logs = new(new NullOutput());
+        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        GrpcDurableTaskWorker worker = CreateActivityWorker(options, workerOptions, new SimpleLoggerFactory(logs), services);
+        object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
+        using CancellationTokenSource shutdown = new();
+
+        // Act
+        Task<ProcessorExitReason> processing = InvokeProcessorExecuteAsync(processor, shutdown.Token);
+        P.ActivityResponse result;
+        try
+        {
+            result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            shutdown.Cancel();
+            await processing;
+        }
+
+        // Assert
+        Assert.Equal(maxAttempts, completionAttempts);
+        Assert.Equal(acceptAbandon ? 1 : maxAttempts, abandonAttempts);
+        Assert.Equal(acceptAbandon ? 1 : 2, invoker.GetWorkItemsCallCount);
+        Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
+        Assert.Equal(acceptAbandon ? 0 : 1, entries.Count(l => l.EventId.Name == "ReconnectingAfterAbandonmentFailure"));
+        Assert.Equal("redelivery", result.CompletionToken);
+        Assert.Equal("instance", result.InstanceId);
+        Assert.Equal("42", result.Result);
+        Assert.Null(result.FailureDetails);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_ConnectFailureThreshold_RecreatesConfiguredChannel()
     {
         // Arrange
@@ -2006,7 +2191,8 @@ public class GrpcDurableTaskWorkerTests
     static GrpcDurableTaskWorker CreateActivityWorker(
         GrpcDurableTaskWorkerOptions grpcOptions,
         DurableTaskWorkerOptions workerOptions,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        IServiceProvider? services = null)
     {
         Mock<IDurableTaskFactory> factoryMock = new(MockBehavior.Strict);
         factoryMock
@@ -2032,7 +2218,7 @@ public class GrpcDurableTaskWorkerTests
             workerOptions,
             loggerFactory,
             factoryMock.Object,
-            Mock.Of<IServiceProvider>());
+            services ?? Mock.Of<IServiceProvider>());
     }
 
     static GrpcDurableTaskWorker CreateWorker(
@@ -2098,7 +2284,8 @@ public class GrpcDurableTaskWorkerTests
 
     static void InvokeDispatchWorkItem(object processor, P.WorkItem workItem, CancellationToken cancellationToken)
     {
-        DispatchWorkItemMethod.Invoke(processor, new object?[] { workItem, cancellationToken });
+        using WorkItemStreamRecovery recovery = new(TimeSpan.Zero);
+        DispatchWorkItemMethod.Invoke(processor, [workItem, recovery, cancellationToken]);
     }
 
     static void InvokeApplySuccessfulRecreate(

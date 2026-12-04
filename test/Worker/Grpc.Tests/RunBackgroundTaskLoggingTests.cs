@@ -419,10 +419,9 @@ public class RunBackgroundTaskLoggingTests
 
         fixture.InvokeRunBackgroundTask(workItem, () => Task.FromException(new Exception("boom")));
 
-        // Wait for all retries to be exhausted. The ExecuteAsync loop in the worker logs an "Unexpected error" (for the
-        // abandon exception) after the retry loop gives up, which signals the task has completed.
+        // The handler's UnexpectedError precedes the retries; wait for the terminal abandonment failure.
         await AssertEventually(
-            () => fixture.GetLogs().Count(l => l.EventId.Name == "UnexpectedError") >= 1,
+            () => fixture.GetLogs().Any(l => l.EventId.Name == "WorkItemAbandonmentUnconfirmed"),
             timeoutMs: 10000);
 
         // The Abandoned log should NOT be present since the abandon never succeeded (but the abandoning should be present)
@@ -478,8 +477,9 @@ public class RunBackgroundTaskLoggingTests
         // Wait for the single abandon call to complete
         await WaitAsync(callDoneTcs.Task);
 
-        // Give a brief moment for the final log lines to flush
-        await Task.Delay(100);
+        // A missing token means ownership was lost; only an unconfirmed abandon needs recovery.
+        string expectedEvent = statusCode == StatusCode.NotFound ? "WorkItemOwnershipLost" : "WorkItemAbandonmentUnconfirmed";
+        await AssertEventually(() => fixture.GetLogs().Any(l => l.EventId.Name == expectedEvent));
 
         // The non-transient error must not have been retried – exactly one abandon call
         abandonCallCount.Should().Be(1);
@@ -557,6 +557,7 @@ public class RunBackgroundTaskLoggingTests
     sealed class TestFixture : IAsyncDisposable
     {
         readonly ServiceProvider services;
+        readonly WorkItemStreamRecovery recovery = new(TimeSpan.Zero);
         readonly TestLogProvider logProvider;
 
         public Mock<P.TaskHubSidecarService.TaskHubSidecarServiceClient> ClientMock { get; }
@@ -633,7 +634,7 @@ public class RunBackgroundTaskLoggingTests
 
         public void InvokeRunBackgroundTask(P.WorkItem workItem, Func<Task> handler, CancellationToken cancellationToken = default)
         {
-            this.RunBackgroundTaskMethod.Invoke(this.ProcessorInstance, new object?[] { workItem, handler, cancellationToken });
+            this.RunBackgroundTaskMethod.Invoke(this.ProcessorInstance, [workItem, handler, this.recovery, cancellationToken]);
         }
 
         public IReadOnlyCollection<LogEntry> GetLogs()
@@ -644,6 +645,7 @@ public class RunBackgroundTaskLoggingTests
 
         public ValueTask DisposeAsync()
         {
+            this.recovery.Dispose();
             (this.services as IDisposable)?.Dispose();
             return default;
         }

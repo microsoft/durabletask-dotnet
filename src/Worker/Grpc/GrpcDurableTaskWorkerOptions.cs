@@ -42,6 +42,13 @@ public sealed class GrpcDurableTaskWorkerOptions : DurableTaskWorkerOptions
     public CallInvoker? CallInvoker { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to reconnect the work-item stream when abandonment cannot be confirmed.
+    /// Enable only for backends that release outstanding deliveries when the stream closes and
+    /// reject stale completions. Defaults to false; Azure Durable Task Scheduler enables it.
+    /// </summary>
+    public bool ReconnectOnUnconfirmedAbandonment { get; set; }
+
+    /// <summary>
     /// Gets the gRPC interceptors applied to every <see cref="CallInvoker"/> the worker builds from its
     /// configured transport, including invokers rebuilt after the underlying channel is recreated.
     /// </summary>

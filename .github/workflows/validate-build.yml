@@ -76,6 +76,6 @@ jobs:
       with:
         global-json-file: global.json
 
-    - name: Run DTS emulator rewind tests
+    - name: Run DTS emulator integration tests
       shell: pwsh
       run: ./test/Grpc.IntegrationTests/run-dts-emulator-tests.ps1 -Configuration release

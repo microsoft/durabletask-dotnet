@@ -19,6 +19,7 @@ namespace Microsoft.DurableTask.Grpc.Tests;
 /// End-to-end rewind tests that run against the DTS emulator.
 /// </summary>
 [Trait("Category", "DtsEmulator")]
+[Collection("DTS emulator")]
 public sealed class DtsRewindIntegrationTests : IDisposable
 {
     readonly CancellationTokenSource testTimeoutSource =

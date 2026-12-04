@@ -110,5 +110,11 @@ namespace Microsoft.DurableTask.Worker.Grpc
 
         [LoggerMessage(EventId = 79, Level = LogLevel.Warning, Message = "Ownership of '{workItemType}' work item was lost before abandonment. Completion token = '{completionToken}'")]
         public static partial void WorkItemOwnershipLost(this ILogger logger, string workItemType, string completionToken, Exception exception);
+
+        [LoggerMessage(EventId = 80, Level = LogLevel.Warning, Message = "{instanceId}: Could not confirm work-item abandonment. Completion token = '{completionToken}'")]
+        public static partial void WorkItemAbandonmentUnconfirmed(this ILogger logger, string instanceId, string completionToken, Exception exception);
+
+        [LoggerMessage(EventId = 81, Level = LogLevel.Warning, Message = "Reconnecting the work-item stream after unconfirmed abandonment so the backend can release outstanding deliveries.")]
+        public static partial void ReconnectingAfterAbandonmentFailure(this ILogger logger);
     }
 }

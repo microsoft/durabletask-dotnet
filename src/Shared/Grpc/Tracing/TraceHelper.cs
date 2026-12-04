@@ -320,7 +320,7 @@ static class TraceHelper
 
         if (failedEvent != null)
         {
-            string statusDescription = failedEvent.FailureDetails.ErrorMessage
+            string statusDescription = failedEvent.FailureDetails?.ErrorMessage
                                        ?? "Unspecified sub-orchestration failure";
             activity?.SetStatus(ActivityStatusCode.Error, statusDescription);
         }

@@ -19,7 +19,7 @@ internal enum WorkItemStreamOutcome
     /// <summary>The stream completed without exception (e.g. server-initiated graceful close).</summary>
     GracefulDrain,
 
-    /// <summary>A handler could not confirm abandonment and the stream is ready to reconnect.</summary>
+    /// <summary>The worker stopped reading because it could not confirm that a work item was abandoned.</summary>
     SettlementFailure,
 }
 
@@ -97,8 +97,7 @@ internal static class WorkItemStreamConsumer
             }
         }
 
-        // A pending gRPC read cannot be uncancelled. Let the recovery coordinator choose which
-        // timeout wins before forwarding cancellation to the transport, not in the catch block.
+        // Ignore heartbeat timeouts during a drain. Cancelling the read would close the stream early.
         using CancellationTokenRegistration heartbeatRegistration = recovery != null && silentDisconnectEnabled
             ? timeoutSource.Token.Register(recovery.OnSilentDisconnect)
             : default;

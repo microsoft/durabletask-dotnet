@@ -25,7 +25,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout, Func<int>? nextReconn
     /// <summary>Gets this stream's backoff index, unaffected by later settlements during the drain.</summary>
     public int ReconnectAttempt { get; private set; }
 
-    /// <summary>Requests a bounded drain without counting the caller as a dispatched handler.</summary>
+    /// <summary>Starts the drain timer when the reader or a handler cannot confirm abandonment.</summary>
     public void RequestRecovery()
     {
         lock (this.gate)
@@ -41,7 +41,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout, Func<int>? nextReconn
         }
     }
 
-    /// <summary>Cancels a silent stream unless a settlement drain already owns the pending read.</summary>
+    /// <summary>Cancels the read on a heartbeat timeout unless the stream is already draining.</summary>
     public void OnSilentDisconnect()
     {
         lock (this.gate)
@@ -81,7 +81,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout, Func<int>? nextReconn
             this.running--;
             if (this.closed || this.silentDisconnect)
             {
-                // This stream ended independently. Never reset its replacement.
+                // A late handler can finish after this stream starts closing.
                 return;
             }
 
@@ -101,7 +101,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout, Func<int>? nextReconn
 
     void CancelIfDrained()
     {
-        // A zero handler count is only final once the reader can no longer register a returned delivery.
+        // Wait for the reader to stop. Its last read can still start one more handler.
         if (this.dispatchStopped && this.running == 0)
         {
             this.stopReading.CancelAfter(TimeSpan.Zero);

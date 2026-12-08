@@ -568,8 +568,8 @@ public class GrpcDurableTaskWorkerTests
     [Fact]
     public async Task UnconfirmedPayloadAbandon_DrainsAndCountsFailureBeforeOtherHandlerSettlesAsync()
     {
-        // Arrange: the first stream delivers B, whose completion is held, then unreadable A.
-        // The second stream delivers unreadable C. A and C both fail abandonment with ambiguous NotFound.
+        // Arrange: hold B's completion open. Abandoning unreadable item A returns NotFound.
+        // After B completes, the next stream gets the same error when it tries to abandon unreadable item C.
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
         TaskCompletionSource healthyPending = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource allowCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -649,8 +649,8 @@ public class GrpcDurableTaskWorkerTests
     [Fact]
     public async Task SettlementReconnectBackoff_ResetsOnSettlementNotPingAsync()
     {
-        // Arrange: the first two streams only receive pings and fail settlement. The third
-        // successfully completes an activity before another delivery fails on that stream.
+        // Arrange: each of the first two streams gets pings and an activity it cannot complete or abandon.
+        // The third stream completes one activity, then cannot complete or abandon the next one.
         using CancellationTokenSource shutdown = new();
         TaskCompletionSource healthyHandlerFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource fourthStream = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -720,7 +720,7 @@ public class GrpcDurableTaskWorkerTests
             await processing;
         }
 
-        // Assert: compare the actual backoff indices, not wall-clock delays under full jitter.
+        // Assert: this test sets reconnect delays to zero, so check the attempt numbers in the log.
         Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
         Assert.Equal(new[]
         {

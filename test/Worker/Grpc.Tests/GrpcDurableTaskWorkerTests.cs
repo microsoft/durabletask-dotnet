@@ -221,12 +221,14 @@ public class GrpcDurableTaskWorkerTests
         using var registration = recovery.ReadCancellation.Register(() => closed.TrySetResult());
 
         // Act
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
         Assert.True(recovery.IsDraining);
         recovery.StopDispatching();
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
         Assert.False(recovery.ReadCancellation.IsCancellationRequested);
-        recovery.FinishWorkItem(requestRecovery: false);
+        recovery.FinishWorkItem();
 
         // Assert
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -249,7 +251,8 @@ public class GrpcDurableTaskWorkerTests
         using var registration = recovery.ReadCancellation.Register(() => closed.TrySetResult());
 
         // Act
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
         if (!stalledRead)
         {
             recovery.StopDispatching();
@@ -261,16 +264,16 @@ public class GrpcDurableTaskWorkerTests
         // Assert: the deadline fired without the stalled participant, and a late failure is harmless.
         if (!stalledRead)
         {
-            recovery.FinishWorkItem(requestRecovery: true);
+            recovery.RequestRecovery();
+            recovery.FinishWorkItem();
         }
     }
 
     [Theory]
-    [InlineData(true, false, true)]
-    [InlineData(false, false, true)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, false)]
-    public async Task ProcessorExecuteAsync_RecoversOnlyOnCompatibleBackendAsync(bool acceptAbandon, bool cancelAsRpc, bool scheduler)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task ProcessorExecuteAsync_RecoversOnlyOnCompatibleBackendAsync(bool acceptAbandon, bool scheduler)
     {
         // Arrange: only the scheduler releases an unconfirmed delivery on stream disposal.
         const int maxAttempts = 3;
@@ -311,14 +314,7 @@ public class GrpcDurableTaskWorkerTests
                 {
                     if (!available.TryDequeue(out P.WorkItem? item))
                     {
-                        try
-                        {
-                            await Task.Delay(5, ct);
-                        }
-                        catch (OperationCanceledException) when (cancelAsRpc)
-                        {
-                            throw new RpcException(new Status(StatusCode.Cancelled, "Read cancelled"));
-                        }
+                        await Task.Delay(5, ct);
 
                         item = new P.WorkItem { HealthPing = new P.HealthPing() };
                         if (Volatile.Read(ref abandonAttempts) > 0)
@@ -453,7 +449,8 @@ public class GrpcDurableTaskWorkerTests
         Task<WorkItemStreamOutcome> processing = (Task<WorkItemStreamOutcome>)ProcessWorkItemsAsyncMethod.Invoke(
             CreateProcessor(worker, client), [stream, recovery, timeout.Token, null, null])!;
         await readPending.Task.WaitAsync(timeout.Token);
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
         delivery.SetResult(CreateRecoveryActivity("in-flight-read"));
 
         // Assert: the stream must stay open while the returned delivery is settling.
@@ -470,6 +467,183 @@ public class GrpcDurableTaskWorkerTests
 
         Assert.Equal(WorkItemStreamOutcome.SettlementFailure, await processing.WaitAsync(timeout.Token));
         Assert.Equal(1, reader.ReadCount);
+    }
+
+    [Fact]
+    public async Task DrainDeadline_CancelsPendingMoveNextAsRpcCancelledAsync()
+    {
+        // Arrange
+        using WorkItemStreamRecovery recovery = new(TimeSpan.FromMilliseconds(20));
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+        TaskCompletionSource reading = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool cancelledInMoveNext = false;
+        ScriptedWorkItemReader reader = new(async (_, ct) =>
+        {
+            reading.SetResult();
+            try
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelledInMoveNext = true;
+                throw new RpcException(new Status(StatusCode.Cancelled, "Local read cancelled"));
+            }
+
+            throw new InvalidOperationException("Expected pending read to be cancelled.");
+        });
+        using AsyncServerStreamingCall<P.WorkItem> stream = CreateServerStreamingCall(reader);
+        object processor = CreateProcessor(CreateWorker(new()), new P.TaskHubSidecarService.TaskHubSidecarServiceClient(Mock.Of<CallInvoker>()));
+
+        // Act
+        Task<WorkItemStreamOutcome> processing = (Task<WorkItemStreamOutcome>)ProcessWorkItemsAsyncMethod.Invoke(
+            processor, [stream, recovery, timeout.Token, null, null])!;
+        await reading.Task.WaitAsync(timeout.Token);
+        recovery.RequestRecovery();
+
+        // Assert
+        Assert.Equal(WorkItemStreamOutcome.SettlementFailure, await processing.WaitAsync(timeout.Token));
+        Assert.True(cancelledInMoveNext);
+    }
+
+    [Theory]
+    [InlineData(StatusCode.OK)]
+    [InlineData(StatusCode.Unavailable)]
+    [InlineData(StatusCode.NotFound)]
+    public async Task FilterRejection_OnlyAbandonsNeverCompletesAsync(StatusCode abandonStatus)
+    {
+        // Arrange
+        Mock<IOrchestrationFilter> filter = new();
+        filter.Setup(f => f.IsOrchestrationValidAsync(It.IsAny<OrchestrationFilterParameters>(), It.IsAny<CancellationToken>()))
+            .Returns(new ValueTask<bool>(false));
+        List<string> operations = [];
+        ScriptedWorkerCallInvoker invoker = new((_, _) => throw new NotSupportedException(), (_, _) => throw new NotSupportedException())
+        {
+            UnaryResponse = (method, _, _) =>
+            {
+                operations.Add(method);
+                if (method == "CompleteOrchestratorTask")
+                {
+                    return Task.FromResult<object>(new P.CompleteTaskResponse());
+                }
+
+                if (abandonStatus != StatusCode.OK)
+                {
+                    throw new RpcException(new Status(abandonStatus, "Abandon did not confirm settlement"));
+                }
+
+                return Task.FromResult<object>(new P.AbandonOrchestrationTaskResponse());
+            },
+        };
+        GrpcDurableTaskWorkerOptions options = new();
+        options.Internal.TransientRetryMaxAttempts = 1;
+        using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
+        object processor = CreateProcessor(CreateWorker(options), new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker), filter.Object);
+        P.WorkItem delivery = new()
+        {
+            CompletionToken = "filtered",
+            OrchestratorRequest = new P.OrchestratorRequest
+            {
+                InstanceId = "instance",
+                NewEvents = { new P.HistoryEvent
+                {
+                    Timestamp = new Timestamp(),
+                    ExecutionStarted = new P.ExecutionStartedEvent
+                    {
+                        Name = "Filtered", OrchestrationInstance = new P.OrchestrationInstance { InstanceId = "instance" },
+                    },
+                } },
+            },
+        };
+
+        // Act
+        await (Task)OnRunOrchestratorAsyncMethod.Invoke(processor, [delivery, recovery, CancellationToken.None])!;
+
+        // Assert
+        Assert.Equal(new[] { "AbandonTaskOrchestratorWorkItem" }, operations);
+        Assert.Equal(abandonStatus != StatusCode.OK, recovery.IsDraining);
+        filter.Verify(f => f.IsOrchestrationValidAsync(It.IsAny<OrchestrationFilterParameters>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnconfirmedPayloadAbandon_DrainsAndCountsFailureBeforeOtherHandlerSettlesAsync()
+    {
+        // Arrange: the first stream delivers B, whose completion is held, then unreadable A.
+        // The second stream delivers unreadable C. A and C both fail abandonment with ambiguous NotFound.
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+        TaskCompletionSource healthyPending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource allowCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource drainStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondStream = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource thirdStream = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<Xunit.Abstractions.ITestOutputHelper> output = new();
+        output.Setup(o => o.WriteLine(It.Is<string>(s => s.Contains("Could not confirm work-item abandonment"))))
+            .Callback(() => drainStarted.TrySetResult());
+        TestLogProvider logs = new(output.Object);
+        ScriptedWorkerCallInvoker invoker = new(
+            (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
+            (stream, _) => CreateServerStreamingCall(new ScriptedWorkItemReader(async (read, ct) =>
+            {
+                if (stream == 1 && read == 1)
+                {
+                    return CreateRecoveryActivity("B");
+                }
+
+                if (stream == 1)
+                {
+                    await healthyPending.Task.WaitAsync(ct);
+                    throw new WorkItemPayloadException(CreateRecoveryActivity("A"), new IOException("Unreadable A"));
+                }
+
+                if (stream == 2)
+                {
+                    secondStream.TrySetResult();
+                    throw new WorkItemPayloadException(CreateRecoveryActivity("C"), new IOException("Unreadable C"));
+                }
+
+                thirdStream.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                throw new InvalidOperationException();
+            })))
+        {
+            UnaryResponse = async (_, request, call) =>
+            {
+                if (request is P.ActivityResponse { CompletionToken: "B" })
+                {
+                    healthyPending.SetResult();
+                    await allowCompletion.Task.WaitAsync(call.CancellationToken);
+                    return new P.CompleteTaskResponse();
+                }
+
+                Assert.IsType<P.AbandonActivityTaskRequest>(request);
+                throw new RpcException(new Status(StatusCode.NotFound, "Not found"));
+            },
+        };
+        using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
+        GrpcDurableTaskWorkerOptions options = new() { ReconnectOnUnconfirmedAbandonment = true };
+        options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        GrpcDurableTaskWorker worker = CreateActivityWorker(options, new() { Logging = { UseLegacyCategories = false } }, new SimpleLoggerFactory(logs), services);
+        object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
+
+        // Act
+        Task<ProcessorExitReason> processing = InvokeProcessorExecuteAsync(processor, timeout.Token);
+        try
+        {
+            await drainStarted.Task.WaitAsync(timeout.Token);
+            await Assert.ThrowsAsync<TimeoutException>(() => secondStream.Task.WaitAsync(TimeSpan.FromMilliseconds(100)));
+            allowCompletion.SetResult();
+            await thirdStream.Task.WaitAsync(timeout.Token);
+        }
+        finally
+        {
+            timeout.Cancel();
+            await processing;
+        }
+
+        // Assert: A started a drain, B then settled, so C must start at attempt zero again.
+        Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
+        Assert.Equal(new[] { "Reconnect attempt 0 will retry after 0 ms.", "Reconnect attempt 0 will retry after 0 ms." },
+            entries.Where(l => l.EventId.Name == "ReconnectBackoff").Take(2).Select(l => l.Message));
     }
 
     [Fact]
@@ -2429,14 +2603,14 @@ public class GrpcDurableTaskWorkerTests
         return (Task)ExecuteAsyncMethod.Invoke(worker, new object?[] { cancellationToken })!;
     }
 
-    static object CreateProcessor(GrpcDurableTaskWorker worker, P.TaskHubSidecarService.TaskHubSidecarServiceClient client)
+    static object CreateProcessor(GrpcDurableTaskWorker worker, P.TaskHubSidecarService.TaskHubSidecarServiceClient client, IOrchestrationFilter? filter = null)
     {
         System.Type processorType = typeof(GrpcDurableTaskWorker).GetNestedType("Processor", BindingFlags.NonPublic)!;
         return Activator.CreateInstance(
             processorType,
             BindingFlags.Public | BindingFlags.Instance,
             binder: null,
-            args: new object?[] { worker, client, null, null },
+            args: new object?[] { worker, client, filter, null },
             culture: null)!;
     }
 
@@ -2515,7 +2689,7 @@ public class GrpcDurableTaskWorkerTests
         CancellationToken cancellationToken)
     {
         Task task = (Task)OnRunOrchestratorAsyncMethod.Invoke(
-            processor, new object?[] { orchestratorRequest, completionToken, cancellationToken })!;
+            processor, new object?[] { new P.WorkItem { OrchestratorRequest = orchestratorRequest, CompletionToken = completionToken }, null, cancellationToken })!;
         await task;
     }
 

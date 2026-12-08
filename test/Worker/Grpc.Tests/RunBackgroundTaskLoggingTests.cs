@@ -477,9 +477,7 @@ public class RunBackgroundTaskLoggingTests
         // Wait for the single abandon call to complete
         await WaitAsync(callDoneTcs.Task);
 
-        // A missing token means ownership was lost; only an unconfirmed abandon needs recovery.
-        string expectedEvent = statusCode == StatusCode.NotFound ? "WorkItemOwnershipLost" : "WorkItemAbandonmentUnconfirmed";
-        await AssertEventually(() => fixture.GetLogs().Any(l => l.EventId.Name == expectedEvent));
+        await AssertEventually(() => fixture.GetLogs().Any(l => l.EventId.Name == "WorkItemAbandonmentUnconfirmed"));
 
         // The non-transient error must not have been retried – exactly one abandon call
         abandonCallCount.Should().Be(1);

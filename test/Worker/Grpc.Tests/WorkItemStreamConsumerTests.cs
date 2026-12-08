@@ -138,10 +138,11 @@ public class WorkItemStreamConsumerTests
         // Act
         Task<WorkItemStreamResult> consume = WorkItemStreamConsumer.ConsumeAsync(
             (ct, _) => PendingRead(ct), ShortTimeout, _ => { }, null, CancellationToken.None, recovery: recovery);
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
         await Assert.ThrowsAsync<TimeoutException>(() => consume.WaitAsync(ShortTimeout + ShortTimeout));
         deliver.SetResult();
-        recovery.FinishWorkItem(requestRecovery: false);
+        recovery.FinishWorkItem();
 
         // Assert: the pending read survived the heartbeat timeout and delivered before the drain finished.
         WorkItemStreamResult result = await consume.WaitAsync(TimeSpan.FromSeconds(5));
@@ -159,7 +160,8 @@ public class WorkItemStreamConsumerTests
         // Act
         WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
             (ct, _) => HangingStream(ct, throwAsRpc: true), ShortTimeout, _ => { }, null, CancellationToken.None, recovery: recovery);
-        recovery.FinishWorkItem(requestRecovery: true);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
 
         // Assert
         Assert.Equal(WorkItemStreamOutcome.SilentDisconnect, result.Outcome);

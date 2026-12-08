@@ -5,7 +5,8 @@ namespace Microsoft.DurableTask.Worker.Grpc;
 
 /// <summary>Coordinates settlement failures for a single GetWorkItems call.</summary>
 /// <param name="drainTimeout">Maximum time to wait for other handlers before reconnecting.</param>
-sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
+/// <param name="nextReconnectAttempt">Captures the backoff index when this stream first requests recovery.</param>
+sealed class WorkItemStreamRecovery(TimeSpan drainTimeout, Func<int>? nextReconnectAttempt = null) : IDisposable
 {
     readonly object gate = new();
     readonly CancellationTokenSource stopReading = new();
@@ -21,12 +22,31 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
     /// <summary>Gets a value indicating whether the reader should stop requesting new deliveries.</summary>
     public bool IsDraining => this.draining;
 
+    /// <summary>Gets this stream's backoff index, unaffected by later settlements during the drain.</summary>
+    public int ReconnectAttempt { get; private set; }
+
+    /// <summary>Requests a bounded drain without counting the caller as a dispatched handler.</summary>
+    public void RequestRecovery()
+    {
+        lock (this.gate)
+        {
+            if (this.closed || this.silentDisconnect || this.draining)
+            {
+                return;
+            }
+
+            this.ReconnectAttempt = nextReconnectAttempt?.Invoke() ?? 0;
+            this.draining = true;
+            this.stopReading.CancelAfter(drainTimeout);
+        }
+    }
+
     /// <summary>Cancels a silent stream unless a settlement drain already owns the pending read.</summary>
     public void OnSilentDisconnect()
     {
         lock (this.gate)
         {
-            if (!this.closed && !this.draining)
+            if (!this.draining)
             {
                 this.silentDisconnect = true;
                 this.stopReading.CancelAfter(TimeSpan.Zero);
@@ -54,8 +74,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
     }
 
     /// <summary>Unregisters a handler and ends the read once a requested drain completes.</summary>
-    /// <param name="requestRecovery">Whether the handler could not confirm abandonment.</param>
-    public void FinishWorkItem(bool requestRecovery)
+    public void FinishWorkItem()
     {
         lock (this.gate)
         {
@@ -64,12 +83,6 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
             {
                 // This stream ended independently. Never reset its replacement.
                 return;
-            }
-
-            if (requestRecovery && !this.draining)
-            {
-                this.draining = true;
-                this.stopReading.CancelAfter(drainTimeout);
             }
 
             this.CancelIfDrained();

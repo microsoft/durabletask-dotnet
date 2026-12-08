@@ -288,7 +288,8 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
 
     static void InvokeDispatchWorkItem(object processor, P.WorkItem workItem, CancellationToken cancellationToken)
     {
-        DispatchWorkItemMethod.Invoke(processor, new object?[] { workItem, cancellationToken });
+        using WorkItemStreamRecovery recovery = new(TimeSpan.Zero);
+        DispatchWorkItemMethod.Invoke(processor, [workItem, recovery, cancellationToken]);
     }
 
     static AsyncUnaryCall<TResponse> CreateUnaryCall<TResponse>(Task<TResponse> responseTask)

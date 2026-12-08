@@ -34,6 +34,7 @@ sealed partial class GrpcDurableTaskWorker
         const int MaxInlineOrchestratorResponseSizeInBytes = 4_089_446;
 
         static readonly Google.Protobuf.WellKnownTypes.Empty EmptyMessage = new();
+        static readonly TimeSpan SettlementDrainTimeout = TimeSpan.FromSeconds(30);
 
         readonly GrpcDurableTaskWorker worker;
         readonly TaskHubSidecarServiceClient client;
@@ -42,6 +43,7 @@ sealed partial class GrpcDurableTaskWorker
         readonly DTCore.IExceptionPropertiesProvider? exceptionPropertiesProvider;
         [Obsolete("Experimental")]
         readonly IOrchestrationFilter? orchestrationFilter;
+        int settlementReconnectAttempt;
 
         public Processor(GrpcDurableTaskWorker worker, TaskHubSidecarServiceClient client, IOrchestrationFilter? orchestrationFilter = null, IExceptionPropertiesProvider? exceptionPropertiesProvider = null)
         {
@@ -73,8 +75,12 @@ sealed partial class GrpcDurableTaskWorker
                 try
                 {
                     using AsyncServerStreamingCall<P.WorkItem> stream = await this.ConnectAsync(cancellation);
-                    await this.ProcessWorkItemsAsync(
+                    using WorkItemStreamRecovery? recovery = this.worker.grpcOptions.ReconnectOnUnconfirmedAbandonment
+                        ? new(SettlementDrainTimeout, () => Interlocked.Increment(ref this.settlementReconnectAttempt) - 1)
+                        : null;
+                    WorkItemStreamOutcome outcome = await this.ProcessWorkItemsAsync(
                         stream,
+                        recovery,
                         cancellation,
                         onFirstMessage: () =>
                         {
@@ -82,6 +88,11 @@ sealed partial class GrpcDurableTaskWorker
                             reconnectAttempt = 0;
                         },
                         onChannelLikelyPoisoned: () => channelLikelyPoisoned = true);
+                    if (outcome == WorkItemStreamOutcome.SettlementFailure)
+                    {
+                        // Pings confirm read connectivity, not that the backend can settle a delivery.
+                        reconnectAttempt = recovery!.ReconnectAttempt;
+                    }
                 }
                 catch (RpcException) when (cancellation.IsCancellationRequested)
                 {
@@ -377,8 +388,9 @@ sealed partial class GrpcDurableTaskWorker
             return interval >= maxOffset ? maxDeadlineUtc : now.Add(interval);
         }
 
-        async Task ProcessWorkItemsAsync(
+        async Task<WorkItemStreamOutcome> ProcessWorkItemsAsync(
             AsyncServerStreamingCall<P.WorkItem> stream,
+            WorkItemStreamRecovery? recovery,
             CancellationToken cancellation,
             Action? onFirstMessage = null,
             Action? onChannelLikelyPoisoned = null)
@@ -391,23 +403,25 @@ sealed partial class GrpcDurableTaskWorker
             // Catch delivery failures inside the iterator; a faulted ReadAllAsync cannot be resumed.
             // A false transport read still ends this stream permanently.
             WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
-                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, ct),
+                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, recovery, ct),
                 silentDisconnectTimeout,
-                workItem => this.DispatchWorkItem(workItem, cancellation),
+                workItem => this.DispatchWorkItem(workItem, recovery, cancellation),
                 onFirstMessage,
-                cancellation);
+                cancellation,
+                recovery: recovery);
 
             switch (result.Outcome)
             {
-                case WorkItemStreamOutcome.Shutdown:
-                    return;
+                case WorkItemStreamOutcome.SettlementFailure:
+                    this.Logger.ReconnectingAfterAbandonmentFailure();
+                    break;
 
                 case WorkItemStreamOutcome.SilentDisconnect:
                     // Stream stopped producing messages (including health pings) for longer than the
                     // configured window. Treat as a poisoned channel.
                     this.Logger.ConnectionTimeout();
                     onChannelLikelyPoisoned?.Invoke();
-                    return;
+                    break;
 
                 case WorkItemStreamOutcome.GracefulDrain:
                     // Canonical signal sent by the backend during a graceful drain (HTTP/2 GOAWAY +
@@ -425,17 +439,28 @@ sealed partial class GrpcDurableTaskWorker
                         onChannelLikelyPoisoned?.Invoke();
                     }
 
-                    return;
+                    break;
             }
+
+            return result.Outcome;
         }
 
         async IAsyncEnumerable<P.WorkItem> ReadWorkItemsAsync(
             IAsyncStreamReader<P.WorkItem> reader,
             Action onMessageReceived,
+            WorkItemStreamRecovery? recovery,
             [EnumeratorCancellation] CancellationToken cancellation)
         {
             while (true)
             {
+                if (recovery is { IsDraining: true })
+                {
+                    recovery.StopDispatching();
+
+                    // Don't start another read (which could download payloads) while draining.
+                    await Task.Delay(Timeout.Infinite, cancellation).ConfigureAwait(false);
+                }
+
                 bool hasNext;
                 try
                 {
@@ -444,7 +469,9 @@ sealed partial class GrpcDurableTaskWorker
                 catch (WorkItemPayloadException ex)
                 {
                     onMessageReceived();
-                    await this.AbandonUnresolvedWorkItemAsync(ex, cancellation).ConfigureAwait(false);
+                    cancellation.ThrowIfCancellationRequested();
+                    this.Logger.UnexpectedError(ex, GetInstanceId(ex.WorkItem));
+                    await this.TryAbandonWorkItemAsync(ex.WorkItem, recovery, cancellation, propagateFailure: recovery is null).ConfigureAwait(false);
                     continue;
                 }
 
@@ -457,59 +484,25 @@ sealed partial class GrpcDurableTaskWorker
             }
         }
 
-        async Task AbandonUnresolvedWorkItemAsync(WorkItemPayloadException exception, CancellationToken cancellation)
-        {
-            cancellation.ThrowIfCancellationRequested();
-            P.WorkItem workItem = exception.WorkItem;
-            string instanceId = workItem.OrchestratorRequest?.InstanceId
-                ?? workItem.ActivityRequest?.OrchestrationInstance?.InstanceId
-                ?? workItem.EntityRequest?.InstanceId
-                ?? workItem.EntityRequestV2?.InstanceId
-                ?? string.Empty;
-            this.Logger.UnexpectedError(exception, instanceId);
-            try
-            {
-                await this.ExecuteWithRetryAsync(
-                    () => workItem.RequestCase switch
-                    {
-                        P.WorkItem.RequestOneofCase.OrchestratorRequest =>
-                            this.client.AbandonTaskOrchestratorWorkItemAsync(
-                                new P.AbandonOrchestrationTaskRequest { CompletionToken = workItem.CompletionToken },
-                                cancellationToken: cancellation).ResponseAsync,
-                        P.WorkItem.RequestOneofCase.ActivityRequest =>
-                            this.client.AbandonTaskActivityWorkItemAsync(
-                                new P.AbandonActivityTaskRequest { CompletionToken = workItem.CompletionToken },
-                                cancellationToken: cancellation).ResponseAsync,
-                        P.WorkItem.RequestOneofCase.EntityRequest or P.WorkItem.RequestOneofCase.EntityRequestV2 =>
-                            this.client.AbandonTaskEntityWorkItemAsync(
-                                new P.AbandonEntityTaskRequest { CompletionToken = workItem.CompletionToken },
-                                cancellationToken: cancellation).ResponseAsync,
-                        _ => throw new InvalidOperationException($"Cannot abandon unresolved {workItem.RequestCase}."),
-                    },
-                    "AbandonUnresolvedWorkItem",
-                    cancellation);
-            }
-            catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound && !cancellation.IsCancellationRequested)
-            {
-                this.Logger.WorkItemOwnershipLost(workItem.RequestCase.ToString(), workItem.CompletionToken, ex);
-            }
-        }
+        static string GetInstanceId(P.WorkItem workItem) =>
+            workItem.OrchestratorRequest?.InstanceId ??
+            workItem.ActivityRequest?.OrchestrationInstance?.InstanceId ??
+            workItem.EntityRequest?.InstanceId ??
+            workItem.EntityRequestV2?.InstanceId ??
+            string.Empty;
 
-        void DispatchWorkItem(P.WorkItem workItem, CancellationToken cancellation)
+        void DispatchWorkItem(P.WorkItem workItem, WorkItemStreamRecovery? recovery, CancellationToken cancellation)
         {
             if (workItem.RequestCase == P.WorkItem.RequestOneofCase.OrchestratorRequest)
             {
                 this.RunBackgroundTask(
                     workItem,
-                    () => this.OnRunOrchestratorAsync(
-                        workItem.OrchestratorRequest,
-                        workItem.CompletionToken,
-                        cancellation),
+                    () => this.OnRunOrchestratorAsync(workItem, recovery, cancellation),
+                    recovery,
                     cancellation);
             }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.ActivityRequest)
             {
-                this.NotifyActivity(ActivityNotificationPhase.Started);
                 this.RunBackgroundTask(
                     workItem,
                     async () =>
@@ -517,8 +510,8 @@ sealed partial class GrpcDurableTaskWorker
                         try
                         {
                             await this.OnRunActivityAsync(
-                                workItem.ActivityRequest,
-                                workItem.CompletionToken,
+                                workItem,
+                                recovery,
                                 cancellation).ConfigureAwait(false);
                         }
                         finally
@@ -526,6 +519,7 @@ sealed partial class GrpcDurableTaskWorker
                             this.NotifyActivity(ActivityNotificationPhase.Completed);
                         }
                     },
+                    recovery,
                     cancellation);
             }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.EntityRequest)
@@ -533,6 +527,7 @@ sealed partial class GrpcDurableTaskWorker
                 this.RunBackgroundTask(
                     workItem,
                     () => this.OnRunEntityBatchAsync(workItem.EntityRequest.ToEntityBatchRequest(), cancellation),
+                    recovery,
                     cancellation);
             }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.EntityRequestV2)
@@ -548,6 +543,7 @@ sealed partial class GrpcDurableTaskWorker
                         cancellation,
                         workItem.CompletionToken,
                         operationInfos),
+                     recovery,
                      cancellation);
             }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.HealthPing)
@@ -585,8 +581,15 @@ sealed partial class GrpcDurableTaskWorker
             }
         }
 
-        void RunBackgroundTask(P.WorkItem? workItem, Func<Task> handler, CancellationToken cancellation)
+        void RunBackgroundTask(P.WorkItem workItem, Func<Task> handler, WorkItemStreamRecovery? recovery, CancellationToken cancellation)
         {
+            recovery?.StartWorkItem();
+
+            if (workItem.ActivityRequest is not null)
+            {
+                this.NotifyActivity(ActivityNotificationPhase.Started);
+            }
+
             // TODO: is Task.Run appropriate here? Should we have finer control over the tasks and their threads?
             _ = Task.Run(
                 async () =>
@@ -595,101 +598,99 @@ sealed partial class GrpcDurableTaskWorker
                 {
                     await handler();
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
                 {
                     // Shutting down - ignore
                 }
                 catch (Exception ex)
                 {
-                    string instanceId =
-                        workItem?.OrchestratorRequest?.InstanceId ??
-                        workItem?.ActivityRequest?.OrchestrationInstance?.InstanceId ??
-                        workItem?.EntityRequest?.InstanceId ??
-                        workItem?.EntityRequestV2?.InstanceId ??
-                        string.Empty;
-                    this.Logger.UnexpectedError(ex, instanceId);
-
-                    if (workItem?.OrchestratorRequest != null)
-                    {
-                        this.Logger.AbandoningOrchestratorWorkItem(instanceId, workItem.CompletionToken ?? string.Empty);
-                        await this.ExecuteWithRetryAsync(
-                            async () => await this.client.AbandonTaskOrchestratorWorkItemAsync(
-                                new P.AbandonOrchestrationTaskRequest
-                                {
-                                    CompletionToken = workItem.CompletionToken,
-                                },
-                                cancellationToken: cancellation),
-                            nameof(this.client.AbandonTaskOrchestratorWorkItemAsync),
-                            cancellation);
-                        this.Logger.AbandonedOrchestratorWorkItem(instanceId, workItem.CompletionToken ?? string.Empty);
-                    }
-                    else if (workItem?.ActivityRequest != null)
-                    {
-                        this.Logger.AbandoningActivityWorkItem(
-                            instanceId,
-                            workItem.ActivityRequest.Name,
-                            workItem.ActivityRequest.TaskId,
-                            workItem.CompletionToken ?? string.Empty);
-                        await this.ExecuteWithRetryAsync(
-                            async () => await this.client.AbandonTaskActivityWorkItemAsync(
-                                new P.AbandonActivityTaskRequest
-                                {
-                                    CompletionToken = workItem.CompletionToken,
-                                },
-                                cancellationToken: cancellation),
-                            nameof(this.client.AbandonTaskActivityWorkItemAsync),
-                            cancellation);
-                        this.Logger.AbandonedActivityWorkItem(
-                           instanceId,
-                           workItem.ActivityRequest.Name,
-                           workItem.ActivityRequest.TaskId,
-                           workItem.CompletionToken ?? string.Empty);
-                    }
-                    else if (workItem?.EntityRequest != null)
-                    {
-                        this.Logger.AbandoningEntityWorkItem(
-                            workItem.EntityRequest.InstanceId,
-                            workItem.CompletionToken ?? string.Empty);
-                        await this.ExecuteWithRetryAsync(
-                            async () => await this.client.AbandonTaskEntityWorkItemAsync(
-                                new P.AbandonEntityTaskRequest
-                                {
-                                    CompletionToken = workItem.CompletionToken,
-                                },
-                                cancellationToken: cancellation),
-                            nameof(this.client.AbandonTaskEntityWorkItemAsync),
-                            cancellation);
-                        this.Logger.AbandonedEntityWorkItem(
-                            workItem.EntityRequest.InstanceId,
-                            workItem.CompletionToken ?? string.Empty);
-                    }
-                    else if (workItem?.EntityRequestV2 != null)
-                    {
-                        this.Logger.AbandoningEntityWorkItem(
-                            workItem.EntityRequestV2.InstanceId,
-                            workItem.CompletionToken ?? string.Empty);
-                        await this.ExecuteWithRetryAsync(
-                            async () => await this.client.AbandonTaskEntityWorkItemAsync(
-                                new P.AbandonEntityTaskRequest
-                                {
-                                    CompletionToken = workItem.CompletionToken,
-                                },
-                                cancellationToken: cancellation),
-                            nameof(this.client.AbandonTaskEntityWorkItemAsync),
-                            cancellation);
-                        this.Logger.AbandonedEntityWorkItem(
-                            workItem.EntityRequestV2.InstanceId,
-                            workItem.CompletionToken ?? string.Empty);
-                    }
+                    this.Logger.UnexpectedError(ex, GetInstanceId(workItem));
+                    await this.TryAbandonWorkItemAsync(workItem, recovery, cancellation);
+                }
+                finally
+                {
+                    recovery?.FinishWorkItem();
                 }
             });
         }
 
+        async Task TryAbandonWorkItemAsync(P.WorkItem workItem, WorkItemStreamRecovery? recovery, CancellationToken cancellation, bool propagateFailure = false)
+        {
+            string instanceId = GetInstanceId(workItem);
+            try
+            {
+                await this.AbandonWorkItemAsync(workItem, instanceId, cancellation);
+            }
+            catch (RpcException ex) when (recovery is null && ex.StatusCode == StatusCode.NotFound && !cancellation.IsCancellationRequested)
+            {
+                // Preserve legacy sidecar behavior. On DTS, NotFound can also mask an authorization failure.
+                this.Logger.WorkItemOwnershipLost(workItem.RequestCase.ToString(), workItem.CompletionToken, ex);
+            }
+            catch (Exception ex) when (!propagateFailure && cancellation.IsCancellationRequested && ex is OperationCanceledException or RpcException)
+            {
+                // Worker shutdown or stream cancellation already releases the read.
+            }
+            catch (Exception ex) when (!propagateFailure && ex is not OutOfMemoryException
+                and not StackOverflowException and not AccessViolationException and not ThreadAbortException)
+            {
+                if (!cancellation.IsCancellationRequested)
+                {
+                    recovery?.RequestRecovery();
+                }
+
+                this.Logger.WorkItemAbandonmentUnconfirmed(instanceId, workItem.CompletionToken, ex);
+            }
+        }
+
+        async Task AbandonWorkItemAsync(P.WorkItem workItem, string instanceId, CancellationToken cancellation)
+        {
+            string token = workItem.CompletionToken;
+            if (workItem.OrchestratorRequest is not null)
+            {
+                this.Logger.AbandoningOrchestratorWorkItem(instanceId, token);
+                await this.ExecuteWithRetryAsync(
+                    () => this.client.AbandonTaskOrchestratorWorkItemAsync(
+                        new P.AbandonOrchestrationTaskRequest { CompletionToken = token },
+                        cancellationToken: cancellation).ResponseAsync,
+                    nameof(this.client.AbandonTaskOrchestratorWorkItemAsync),
+                    cancellation);
+                this.Logger.AbandonedOrchestratorWorkItem(instanceId, token);
+            }
+            else if (workItem.ActivityRequest is { } activity)
+            {
+                this.Logger.AbandoningActivityWorkItem(instanceId, activity.Name, activity.TaskId, token);
+                await this.ExecuteWithRetryAsync(
+                    () => this.client.AbandonTaskActivityWorkItemAsync(
+                        new P.AbandonActivityTaskRequest { CompletionToken = token },
+                        cancellationToken: cancellation).ResponseAsync,
+                    nameof(this.client.AbandonTaskActivityWorkItemAsync),
+                    cancellation);
+                this.Logger.AbandonedActivityWorkItem(instanceId, activity.Name, activity.TaskId, token);
+            }
+            else if (workItem.EntityRequest is not null || workItem.EntityRequestV2 is not null)
+            {
+                this.Logger.AbandoningEntityWorkItem(instanceId, token);
+                await this.ExecuteWithRetryAsync(
+                    () => this.client.AbandonTaskEntityWorkItemAsync(
+                        new P.AbandonEntityTaskRequest { CompletionToken = token },
+                        cancellationToken: cancellation).ResponseAsync,
+                    nameof(this.client.AbandonTaskEntityWorkItemAsync),
+                    cancellation);
+                this.Logger.AbandonedEntityWorkItem(instanceId, token);
+            }
+            else
+            {
+                throw new InvalidOperationException($"Cannot abandon {workItem.RequestCase}.");
+            }
+        }
+
         async Task OnRunOrchestratorAsync(
-            P.OrchestratorRequest request,
-            string completionToken,
+            P.WorkItem workItem,
+            WorkItemStreamRecovery? recovery,
             CancellationToken cancellationToken)
         {
+            P.OrchestratorRequest request = workItem.OrchestratorRequest;
+            string completionToken = workItem.CompletionToken;
             P.ExecutionRewoundEvent? rewindEvent = request
                 .NewEvents
                 .Where(e => e.EventTypeCase == P.HistoryEvent.EventTypeOneofCase.ExecutionRewound)
@@ -820,6 +821,7 @@ sealed partial class GrpcDurableTaskWorker
 
             DurableTaskWorkerOptions.VersioningOptions? versioning = this.worker.workerOptions.Versioning;
             bool versionFailure = false;
+            bool filterPassed = true;
             try
             {
                 OrchestrationRuntimeState runtimeState = BuildRuntimeState(
@@ -827,7 +829,6 @@ sealed partial class GrpcDurableTaskWorker
                     pastEvents,
                     entityConversionState);
 
-                bool filterPassed = true;
                 if (this.orchestrationFilter != null)
                 {
                     filterPassed = await this.orchestrationFilter.IsOrchestrationValidAsync(
@@ -839,30 +840,14 @@ sealed partial class GrpcDurableTaskWorker
                         cancellationToken);
                 }
 
-                if (!filterPassed)
-                {
-                    this.Logger.AbandoningOrchestrationDueToOrchestrationFilter(request.InstanceId, completionToken);
-                    await this.ExecuteWithRetryAsync(
-                        async () => await this.client.AbandonTaskOrchestratorWorkItemAsync(
-                            new P.AbandonOrchestrationTaskRequest
-                            {
-                                CompletionToken = completionToken,
-                            },
-                            cancellationToken: cancellationToken),
-                        nameof(this.client.AbandonTaskOrchestratorWorkItemAsync),
-                        cancellationToken);
-                    this.Logger.AbandonedOrchestratorWorkItem(request.InstanceId, completionToken);
-                    return;
-                }
-
                 // If versioning has been explicitly set, we attempt to follow that pattern. If it is not set, we don't compare versions here.
-                if (!this.worker.versioningExemptOrchestrations.Contains(runtimeState.Name))
+                if (filterPassed && !this.worker.versioningExemptOrchestrations.Contains(runtimeState.Name))
                 {
                     failureDetails = EvaluateOrchestrationVersioning(versioning, runtimeState.Version, out versionFailure);
                 }
 
                 // Only continue with the work if the versioning check passed.
-                if (failureDetails == null)
+                if (filterPassed && failureDetails == null)
                 {
                     TaskVersion requestedVersion = string.IsNullOrWhiteSpace(runtimeState.Version)
                         ? default
@@ -927,6 +912,13 @@ sealed partial class GrpcDurableTaskWorker
                 failureDetails = unexpected.ToTaskFailureDetails(this.exceptionPropertiesProvider);
             }
 
+            if (!filterPassed)
+            {
+                this.Logger.AbandoningOrchestrationDueToOrchestrationFilter(request.InstanceId, completionToken);
+                await this.TryAbandonWorkItemAsync(workItem, recovery, cancellationToken);
+                return;
+            }
+
             P.OrchestratorResponse response;
             if (result != null)
             {
@@ -964,16 +956,7 @@ sealed partial class GrpcDurableTaskWorker
                 else
                 {
                     this.Logger.AbandoningOrchestrationDueToVersioning(request.InstanceId, completionToken);
-                    await this.ExecuteWithRetryAsync(
-                        async () => await this.client.AbandonTaskOrchestratorWorkItemAsync(
-                            new P.AbandonOrchestrationTaskRequest
-                            {
-                                CompletionToken = completionToken,
-                            },
-                            cancellationToken: cancellationToken),
-                        nameof(this.client.AbandonTaskOrchestratorWorkItemAsync),
-                        cancellationToken);
-                    this.Logger.AbandonedOrchestratorWorkItem(request.InstanceId, completionToken);
+                    await this.TryAbandonWorkItemAsync(workItem, recovery, cancellationToken);
                     return;
                 }
             }
@@ -1032,8 +1015,10 @@ sealed partial class GrpcDurableTaskWorker
                 cancellationToken);
         }
 
-        async Task OnRunActivityAsync(P.ActivityRequest request, string completionToken, CancellationToken cancellation)
+        async Task OnRunActivityAsync(P.WorkItem workItem, WorkItemStreamRecovery? recovery, CancellationToken cancellation)
         {
+            P.ActivityRequest request = workItem.ActivityRequest;
+            string completionToken = workItem.CompletionToken;
             using Activity? traceActivity = TraceHelper.StartTraceActivityForTaskExecution(request);
 
             OrchestrationInstance instance = request.OrchestrationInstance.ToCore();
@@ -1102,17 +1087,7 @@ sealed partial class GrpcDurableTaskWorker
             {
                 if (this.worker.workerOptions.Versioning?.FailureStrategy == DurableTaskWorkerOptions.VersionFailureStrategy.Reject)
                 {
-                    this.Logger.AbandoningActivityWorkItem(instance.InstanceId, request.Name, request.TaskId, completionToken);
-                    await this.ExecuteWithRetryAsync(
-                        async () => await this.client.AbandonTaskActivityWorkItemAsync(
-                            new P.AbandonActivityTaskRequest
-                            {
-                                CompletionToken = completionToken,
-                            },
-                            cancellationToken: cancellation),
-                        nameof(this.client.AbandonTaskActivityWorkItemAsync),
-                        cancellation);
-                    this.Logger.AbandonedActivityWorkItem(instance.InstanceId, request.Name, request.TaskId, completionToken);
+                    await this.TryAbandonWorkItemAsync(workItem, recovery, cancellation);
                 }
 
                 return;
@@ -1305,6 +1280,14 @@ sealed partial class GrpcDurableTaskWorker
                 try
                 {
                     await action();
+
+                    // Only a successful completion or abandonment RPC clears settlement backoff.
+                    // In particular, a handler returning without sending a response is not a success.
+                    if (Volatile.Read(ref this.settlementReconnectAttempt) != 0)
+                    {
+                        Interlocked.Exchange(ref this.settlementReconnectAttempt, 0);
+                    }
+
                     return;
                 }
                 catch (RpcException ex) when (

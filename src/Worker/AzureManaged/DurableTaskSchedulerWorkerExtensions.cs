@@ -101,7 +101,7 @@ public static class DurableTaskSchedulerWorkerExtensions
 
         builder.Services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IConfigureOptions<GrpcDurableTaskWorkerOptions>, ConfigureGrpcChannel>());
-        builder.UseGrpc(_ => { });
+        builder.UseGrpc(options => options.ConfigureForAzureManaged());
     }
 
     /// <summary>
@@ -184,7 +184,6 @@ public static class DurableTaskSchedulerWorkerExtensions
             }
 
             options.SetChannelRecreator((oldChannel, ct) => this.RecreateChannelAsync(cacheKey, source, oldChannel, ct));
-            options.ConfigureForAzureManaged();
         }
 
         /// <summary>

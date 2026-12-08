@@ -120,6 +120,55 @@ public class WorkItemStreamConsumerTests
     }
 
     [Fact]
+    public async Task HeartbeatDuringSettlementDrain_DoesNotCancelPendingReadAsync()
+    {
+        // Arrange: the heartbeat is due before the recovery deadline and another handler is still running.
+        using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
+        recovery.StartWorkItem();
+        recovery.StartWorkItem();
+        TaskCompletionSource deliver = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        async IAsyncEnumerable<P.WorkItem> PendingRead([EnumeratorCancellation] CancellationToken ct)
+        {
+            await deliver.Task.WaitAsync(ct);
+            yield return new P.WorkItem { HealthPing = new P.HealthPing() };
+            recovery.StopDispatching();
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+
+        // Act
+        Task<WorkItemStreamResult> consume = WorkItemStreamConsumer.ConsumeAsync(
+            (ct, _) => PendingRead(ct), ShortTimeout, _ => { }, null, CancellationToken.None, recovery: recovery);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
+        await Assert.ThrowsAsync<TimeoutException>(() => consume.WaitAsync(ShortTimeout + ShortTimeout));
+        deliver.SetResult();
+        recovery.FinishWorkItem();
+
+        // Assert: the pending read survived the heartbeat timeout and delivered before the drain finished.
+        WorkItemStreamResult result = await consume.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkItemStreamOutcome.SettlementFailure, result.Outcome);
+        Assert.True(result.FirstMessageObserved);
+    }
+
+    [Fact]
+    public async Task HeartbeatBeforeSettlementFailure_RemainsSilentDisconnectAsync()
+    {
+        // Arrange
+        using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
+        recovery.StartWorkItem();
+
+        // Act
+        WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
+            (ct, _) => HangingStream(ct, throwAsRpc: true), ShortTimeout, _ => { }, null, CancellationToken.None, recovery: recovery);
+        recovery.RequestRecovery();
+        recovery.FinishWorkItem();
+
+        // Assert
+        Assert.Equal(WorkItemStreamOutcome.SilentDisconnect, result.Outcome);
+        Assert.False(recovery.IsDraining);
+    }
+
+    [Fact]
     public async Task OuterCancellation_WithOceFromStream_ReturnsShutdown()
     {
         // When the inner stream surfaces cancellation as OperationCanceledException, the helper

@@ -71,7 +71,7 @@ internal static class WorkItemStreamConsumer
     /// real elapsed time. Never invoked when <paramref name="silentDisconnectTimeout"/> disables
     /// detection.
     /// </param>
-    /// <param name="recoveryCancellation">Cancels only this stream after a settlement failure.</param>
+    /// <param name="recovery">When enabled, arbitrates heartbeat timeout and settlement recovery for this stream.</param>
     /// <returns>The classified outcome plus whether any message was observed.</returns>
     public static async Task<WorkItemStreamResult> ConsumeAsync(
         Func<CancellationToken, Action, IAsyncEnumerable<P.WorkItem>> openStream,
@@ -80,7 +80,7 @@ internal static class WorkItemStreamConsumer
         Action? onFirstMessage,
         CancellationToken cancellation,
         Action? onSilentDisconnectTimerArmed = null,
-        CancellationToken recoveryCancellation = default)
+        WorkItemStreamRecovery? recovery = null)
     {
         bool silentDisconnectEnabled = silentDisconnectTimeout > TimeSpan.Zero;
 
@@ -97,12 +97,16 @@ internal static class WorkItemStreamConsumer
             }
         }
 
+        // A pending gRPC read cannot be uncancelled. Let the recovery coordinator choose which
+        // timeout wins before forwarding cancellation to the transport, not in the catch block.
+        using CancellationTokenRegistration heartbeatRegistration = recovery != null && silentDisconnectEnabled
+            ? timeoutSource.Token.Register(recovery.OnSilentDisconnect)
+            : default;
+        CancellationToken readCancellation = recovery?.ReadCancellation ?? timeoutSource.Token;
+        using CancellationTokenSource tokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellation, readCancellation);
+
         // Arm once before reading so the initial gap before the first message is also bounded.
         ArmSilentDisconnectTimer();
-
-        using CancellationTokenSource tokenSource = recoveryCancellation.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, timeoutSource.Token, recoveryCancellation)
-            : CancellationTokenSource.CreateLinkedTokenSource(cancellation, timeoutSource.Token);
 
         bool firstMessageObserved = false;
 
@@ -125,8 +129,7 @@ internal static class WorkItemStreamConsumer
                 onItem(workItem);
             }
         }
-        catch (OperationCanceledException) when (tokenSource.IsCancellationRequested
-            || recoveryCancellation.IsCancellationRequested || cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (tokenSource.IsCancellationRequested)
         {
             // Classify the local cancellation below.
         }
@@ -142,14 +145,11 @@ internal static class WorkItemStreamConsumer
             return new WorkItemStreamResult(WorkItemStreamOutcome.Shutdown, firstMessageObserved);
         }
 
-        if (recoveryCancellation.IsCancellationRequested)
+        if (readCancellation.IsCancellationRequested)
         {
-            return new WorkItemStreamResult(WorkItemStreamOutcome.SettlementFailure, firstMessageObserved);
-        }
-
-        if (timeoutSource.IsCancellationRequested)
-        {
-            return new WorkItemStreamResult(WorkItemStreamOutcome.SilentDisconnect, firstMessageObserved);
+            return new WorkItemStreamResult(
+                recovery?.IsDraining == true ? WorkItemStreamOutcome.SettlementFailure : WorkItemStreamOutcome.SilentDisconnect,
+                firstMessageObserved);
         }
 
         return new WorkItemStreamResult(WorkItemStreamOutcome.GracefulDrain, firstMessageObserved);

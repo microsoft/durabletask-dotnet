@@ -403,12 +403,12 @@ sealed partial class GrpcDurableTaskWorker
             // Catch delivery failures inside the iterator; a faulted ReadAllAsync cannot be resumed.
             // A false transport read still ends this stream permanently.
             WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
-                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, recovery, cancellation, ct),
+                (ct, onMessageReceived) => this.ReadWorkItemsAsync(stream.ResponseStream, onMessageReceived, recovery, ct),
                 silentDisconnectTimeout,
                 workItem => this.DispatchWorkItem(workItem, recovery, cancellation),
                 onFirstMessage,
                 cancellation,
-                recoveryCancellation: recovery?.ReadCancellation ?? default);
+                recovery: recovery);
 
             switch (result.Outcome)
             {
@@ -449,7 +449,6 @@ sealed partial class GrpcDurableTaskWorker
             IAsyncStreamReader<P.WorkItem> reader,
             Action onMessageReceived,
             WorkItemStreamRecovery? recovery,
-            CancellationToken shutdown,
             [EnumeratorCancellation] CancellationToken cancellation)
         {
             while (true)
@@ -458,10 +457,8 @@ sealed partial class GrpcDurableTaskWorker
                 {
                     recovery.StopDispatching();
 
-                    // This is an intentional pause, not a silent disconnect. Don't start another
-                    // read (which could download payloads) or let the heartbeat timeout cut the drain short.
-                    using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(recovery.ReadCancellation, shutdown);
-                    await Task.Delay(Timeout.Infinite, stop.Token).ConfigureAwait(false);
+                    // Don't start another read (which could download payloads) while draining.
+                    await Task.Delay(Timeout.Infinite, cancellation).ConfigureAwait(false);
                 }
 
                 bool hasNext;

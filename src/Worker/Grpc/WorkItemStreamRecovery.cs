@@ -11,6 +11,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
     readonly CancellationTokenSource stopReading = new();
     int running;
     volatile bool draining;
+    bool silentDisconnect;
     bool dispatchStopped;
     bool closed;
 
@@ -19,6 +20,19 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
 
     /// <summary>Gets a value indicating whether the reader should stop requesting new deliveries.</summary>
     public bool IsDraining => this.draining;
+
+    /// <summary>Cancels a silent stream unless a settlement drain already owns the pending read.</summary>
+    public void OnSilentDisconnect()
+    {
+        lock (this.gate)
+        {
+            if (!this.closed && !this.draining)
+            {
+                this.silentDisconnect = true;
+                this.stopReading.CancelAfter(TimeSpan.Zero);
+            }
+        }
+    }
 
     /// <summary>Counts a delivery, including one returned by a read already in flight when draining began.</summary>
     public void StartWorkItem()
@@ -46,7 +60,7 @@ sealed class WorkItemStreamRecovery(TimeSpan drainTimeout) : IDisposable
         lock (this.gate)
         {
             this.running--;
-            if (this.closed)
+            if (this.closed || this.silentDisconnect)
             {
                 // This stream ended independently. Never reset its replacement.
                 return;

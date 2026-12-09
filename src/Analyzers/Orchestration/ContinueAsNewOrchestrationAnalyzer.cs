@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Collections.Immutable;
+using System.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -87,8 +88,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
         static bool IsBoundedByCompileTimeConstantCounter(
             SemanticModel semanticModel,
             IOperation? condition,
-            IOperation loopBody,
-            ImmutableArray<IOperation> atLoopBottom)
+            ILoopOperation loopOperation)
         {
             if (condition is null)
             {
@@ -99,6 +99,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             if (unwrappedCondition is not IBinaryOperation binaryOp)
             {
                 return false;
+            }
+
+            if (binaryOp.OperatorKind == BinaryOperatorKind.ConditionalAnd)
+            {
+                return IsBoundedByCompileTimeConstantCounter(semanticModel, binaryOp.LeftOperand, loopOperation) ||
+                    IsBoundedByCompileTimeConstantCounter(semanticModel, binaryOp.RightOperand, loopOperation);
             }
 
             if (binaryOp.OperatorKind is not (
@@ -115,15 +121,15 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             IOperation right = Unwrap(binaryOp.RightOperand);
 
             if (left is ILocalReferenceOperation leftLocal &&
-                IsBoundedConstantExpression(semanticModel, right, loopBody) &&
-                IsCounterSteppedInLoop(leftLocal.Local, loopBody, atLoopBottom))
+                TryGetBoundedConstantExpressionValue(semanticModel, right, loopOperation, out long rightBound) &&
+                IsBoundedCounterProgression(semanticModel, leftLocal.Local, binaryOp.OperatorKind, rightBound, loopOperation))
             {
                 return true;
             }
 
             if (right is ILocalReferenceOperation rightLocal &&
-                IsBoundedConstantExpression(semanticModel, left, loopBody) &&
-                IsCounterSteppedInLoop(rightLocal.Local, loopBody, atLoopBottom))
+                TryGetBoundedConstantExpressionValue(semanticModel, left, loopOperation, out long leftBound) &&
+                IsBoundedCounterProgression(semanticModel, rightLocal.Local, FlipComparisonOperator(binaryOp.OperatorKind), leftBound, loopOperation))
             {
                 return true;
             }
@@ -131,38 +137,65 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             return false;
         }
 
-        static bool IsBoundedConstantExpression(SemanticModel semanticModel, IOperation operand, IOperation loopBody)
+        static BinaryOperatorKind FlipComparisonOperator(BinaryOperatorKind operatorKind)
         {
-            if (TryGetBoundedIntegralConstant(operand.ConstantValue))
+            return operatorKind switch
+            {
+                BinaryOperatorKind.LessThan => BinaryOperatorKind.GreaterThan,
+                BinaryOperatorKind.LessThanOrEqual => BinaryOperatorKind.GreaterThanOrEqual,
+                BinaryOperatorKind.GreaterThan => BinaryOperatorKind.LessThan,
+                BinaryOperatorKind.GreaterThanOrEqual => BinaryOperatorKind.LessThanOrEqual,
+                _ => operatorKind,
+            };
+        }
+
+        static bool TryGetBoundedConstantExpressionValue(
+            SemanticModel semanticModel,
+            IOperation operand,
+            ILoopOperation loopOperation,
+            out long value)
+        {
+            if (TryGetBoundedIntegralConstant(operand.ConstantValue, out value))
             {
                 return true;
             }
 
+            IOperation rootOperation = GetRootOperation(loopOperation);
             if (operand is ILocalReferenceOperation localRef &&
-                !IsLocalAssignedInOperation(localRef.Local, loopBody))
+                !IsLocalModifiedInOperation(localRef.Local, rootOperation) &&
+                TryGetLocalInitializerConstant(semanticModel, localRef.Local, out value))
             {
-                foreach (SyntaxReference syntaxRef in localRef.Local.DeclaringSyntaxReferences)
+                return true;
+            }
+
+            value = 0;
+            return false;
+        }
+
+        static bool TryGetLocalInitializerConstant(SemanticModel semanticModel, ILocalSymbol local, out long value)
+        {
+            foreach (SyntaxNode syntax in local.DeclaringSyntaxReferences.Select(syntaxRef => syntaxRef.GetSyntax()))
+            {
+                if (syntax is VariableDeclaratorSyntax { Initializer.Value: ExpressionSyntax initExpr } &&
+                    syntax.SyntaxTree == semanticModel.SyntaxTree &&
+                    TryGetBoundedIntegralConstant(semanticModel.GetConstantValue(initExpr), out value))
                 {
-                    if (syntaxRef.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: ExpressionSyntax initExpr } &&
-                        syntaxRef.SyntaxTree == semanticModel.SyntaxTree &&
-                        TryGetBoundedIntegralConstant(semanticModel.GetConstantValue(initExpr)))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
 
+            value = 0;
             return false;
         }
 
-        static bool TryGetBoundedIntegralConstant(Optional<object?> constantValue)
+        static bool TryGetBoundedIntegralConstant(Optional<object?> constantValue, out long numericValue)
         {
+            numericValue = 0;
             if (!constantValue.HasValue || constantValue.Value is null)
             {
                 return false;
             }
 
-            long numericValue;
             switch (constantValue.Value)
             {
                 case int i:
@@ -196,64 +229,486 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             return numericValue >= -MaxBoundedLoopConstant && numericValue <= MaxBoundedLoopConstant;
         }
 
-        static bool IsCounterSteppedInLoop(ILocalSymbol counter, IOperation loopBody, ImmutableArray<IOperation> atLoopBottom)
+        static bool IsBoundedCounterProgression(
+            SemanticModel semanticModel,
+            ILocalSymbol counter,
+            BinaryOperatorKind comparisonOperator,
+            long boundValue,
+            ILoopOperation loopOperation)
         {
-            foreach (IOperation bottomOp in atLoopBottom)
+            if (!TryGetCounterInitialValue(semanticModel, counter, loopOperation, out long initialValue))
             {
-                if (ContainsCounterStep(counter, bottomOp))
+                return false;
+            }
+
+            if (!TryGetValidatedLoopCounterStep(counter, loopOperation, out long stepDelta))
+            {
+                return false;
+            }
+
+            bool isDoWhile = loopOperation is IWhileLoopOperation { ConditionIsTop: false };
+            return EstablishIterationBound(initialValue, comparisonOperator, boundValue, stepDelta, isDoWhile);
+        }
+
+        static bool TryGetCounterInitialValue(
+            SemanticModel semanticModel,
+            ILocalSymbol counter,
+            ILoopOperation loopOperation,
+            out long initialValue)
+        {
+            if (loopOperation is IForLoopOperation forLoop &&
+                TryGetForInitializerConstant(counter, forLoop.Before, out initialValue))
+            {
+                return true;
+            }
+
+            if (!TryGetLocalInitializerConstant(semanticModel, counter, out initialValue))
+            {
+                return false;
+            }
+
+            // Ensure the counter is not declared outside an enclosing outer loop where it could persist across outer iterations.
+            for (IOperation? parent = loopOperation.Parent; parent is not null; parent = parent.Parent)
+            {
+                if (parent is ILoopOperation outerLoop &&
+                    !counter.DeclaringSyntaxReferences.All(r => outerLoop.Syntax.Span.Contains(r.Span)))
                 {
-                    return true;
+                    return false;
                 }
             }
 
-            return ContainsCounterStep(counter, loopBody);
+            // Ensure the counter is never modified anywhere outside the loop itself.
+            IOperation rootOperation = GetRootOperation(loopOperation);
+            foreach (IOperation op in EnumerateSelfAndDescendants(rootOperation))
+            {
+                if (IsInsideOperation(op, loopOperation))
+                {
+                    continue;
+                }
+
+                if (IsDirectModificationOfLocal(op, counter))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
-        static bool ContainsCounterStep(ILocalSymbol counter, IOperation root)
+        static bool TryGetForInitializerConstant(
+            ILocalSymbol counter,
+            ImmutableArray<IOperation> beforeOperations,
+            out long initialValue)
+        {
+            initialValue = 0;
+            bool foundInitializer = false;
+
+            foreach (IOperation beforeOp in beforeOperations)
+            {
+                foreach (IOperation op in EnumerateSelfAndDescendants(beforeOp))
+                {
+                    if (op is IVariableDeclaratorOperation declarator &&
+                        SymbolEqualityComparer.Default.Equals(declarator.Symbol, counter))
+                    {
+                        IOperation? initValue = declarator.Initializer?.Value ??
+                            (declarator.Parent is IVariableDeclarationOperation { Initializer.Value: IOperation parentInit } ? parentInit : null);
+                        if (initValue is null || !TryGetBoundedIntegralConstant(Unwrap(initValue).ConstantValue, out initialValue))
+                        {
+                            return false;
+                        }
+
+                        foundInitializer = true;
+                    }
+                    else if (op is ISimpleAssignmentOperation assign &&
+                             IsLocalReference(assign.Target, counter))
+                    {
+                        if (!TryGetBoundedIntegralConstant(Unwrap(assign.Value).ConstantValue, out initialValue))
+                        {
+                            return false;
+                        }
+
+                        foundInitializer = true;
+                    }
+                    else if (IsDirectModificationOfLocal(op, counter))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return foundInitializer;
+        }
+
+        static bool TryGetValidatedLoopCounterStep(
+            ILocalSymbol counter,
+            ILoopOperation loopOperation,
+            out long stepDelta)
+        {
+            stepDelta = 0;
+
+            IOperation? condition = loopOperation switch
+            {
+                IWhileLoopOperation whileLoop => whileLoop.Condition,
+                IForLoopOperation forLoop => forLoop.Condition,
+                _ => null,
+            };
+
+            if (condition is not null && IsLocalModifiedInOperation(counter, condition))
+            {
+                return false;
+            }
+
+            List<long> deltas = [];
+            bool hasUnconditionalStep = false;
+
+            if (loopOperation is IForLoopOperation forLoopWithBottom)
+            {
+                foreach (IOperation bottomOp in forLoopWithBottom.AtLoopBottom)
+                {
+                    if (!ValidateCounterModificationsInSubtree(counter, bottomOp, deltas))
+                    {
+                        return false;
+                    }
+
+                    if (IsUnconditionalStepStatement(bottomOp, counter))
+                    {
+                        hasUnconditionalStep = true;
+                    }
+                }
+            }
+
+            if (loopOperation.Body is not null)
+            {
+                if (!ValidateCounterModificationsInSubtree(counter, loopOperation.Body, deltas))
+                {
+                    return false;
+                }
+
+                if (HasUnconditionalStepInBody(loopOperation.Body, counter))
+                {
+                    hasUnconditionalStep = true;
+                }
+            }
+
+            if (!hasUnconditionalStep || deltas.Count == 0)
+            {
+                return false;
+            }
+
+            long firstDelta = deltas[0];
+            foreach (long delta in deltas)
+            {
+                if ((delta > 0) != (firstDelta > 0))
+                {
+                    return false;
+                }
+            }
+
+            stepDelta = firstDelta > 0 ? deltas.Min() : deltas.Max();
+            if (deltas.Any(d => d != firstDelta))
+            {
+                // Keep exact step consistency for NotEquals checks by using 0 if mixed step sizes occur;
+                // callers requiring exact divisibility will reject if needed, so reject mixed step sizes altogether.
+                return false;
+            }
+
+            return true;
+        }
+
+        static bool ValidateCounterModificationsInSubtree(
+            ILocalSymbol counter,
+            IOperation root,
+            List<long> deltas)
         {
             foreach (IOperation op in EnumerateSelfAndDescendants(root))
             {
-                switch (op)
+                if (!IsDirectModificationOfLocal(op, counter))
                 {
-                    case IIncrementOrDecrementOperation incDec
-                        when Unwrap(incDec.Target) is ILocalReferenceOperation targetLocal &&
-                             SymbolEqualityComparer.Default.Equals(targetLocal.Local, counter):
-                        return true;
+                    continue;
+                }
 
-                    case ICompoundAssignmentOperation compound
-                        when (compound.OperatorKind is BinaryOperatorKind.Add or BinaryOperatorKind.Subtract) &&
-                             Unwrap(compound.Target) is ILocalReferenceOperation targetLocal &&
-                             SymbolEqualityComparer.Default.Equals(targetLocal.Local, counter) &&
-                             TryGetBoundedIntegralConstant(compound.Value.ConstantValue):
-                        return true;
+                if (!TryGetCounterStepDelta(op, counter, out long delta))
+                {
+                    return false;
+                }
 
-                    case ISimpleAssignmentOperation assign
-                        when Unwrap(assign.Target) is ILocalReferenceOperation targetLocal &&
-                             SymbolEqualityComparer.Default.Equals(targetLocal.Local, counter) &&
-                             Unwrap(assign.Value) is IBinaryOperation bin &&
-                             (bin.OperatorKind is BinaryOperatorKind.Add or BinaryOperatorKind.Subtract):
+                deltas.Add(delta);
+            }
+
+            return true;
+        }
+
+        static bool HasUnconditionalStepInBody(IOperation loopBody, ILocalSymbol counter)
+        {
+            if (loopBody is IBlockOperation block)
+            {
+                foreach (IOperation statement in block.Operations)
+                {
+                    if (IsUnconditionalStepStatement(statement, counter))
+                    {
                         return true;
+                    }
+
+                    if (ContainsContinueOrReturnBranch(statement))
+                    {
+                        return false;
+                    }
+                }
+
+                return false;
+            }
+
+            return IsUnconditionalStepStatement(loopBody, counter);
+        }
+
+        static bool IsUnconditionalStepStatement(IOperation statement, ILocalSymbol counter)
+        {
+            IOperation unwrapped = statement is IExpressionStatementOperation exprStmt
+                ? Unwrap(exprStmt.Operation)
+                : Unwrap(statement);
+
+            return TryGetCounterStepDelta(unwrapped, counter, out _);
+        }
+
+        static bool ContainsContinueOrReturnBranch(IOperation statement)
+        {
+            foreach (IOperation op in EnumerateSelfAndDescendants(statement))
+            {
+                if (op is IBranchOperation or IReturnOperation)
+                {
+                    return true;
                 }
             }
 
             return false;
         }
 
-        static bool IsLocalAssignedInOperation(ILocalSymbol local, IOperation root)
+        static bool TryGetCounterStepDelta(IOperation op, ILocalSymbol counter, out long delta)
+        {
+            delta = 0;
+
+            switch (op)
+            {
+                case IIncrementOrDecrementOperation incDec when IsLocalReference(incDec.Target, counter):
+                    delta = incDec.Kind == OperationKind.Increment ? 1 : -1;
+                    return true;
+
+                case ICompoundAssignmentOperation compound
+                    when (compound.OperatorKind is BinaryOperatorKind.Add or BinaryOperatorKind.Subtract) &&
+                         IsLocalReference(compound.Target, counter) &&
+                         TryGetBoundedIntegralConstant(Unwrap(compound.Value).ConstantValue, out long compoundConst) &&
+                         compoundConst != 0:
+                    delta = compound.OperatorKind == BinaryOperatorKind.Add ? compoundConst : -compoundConst;
+                    return true;
+
+                case ISimpleAssignmentOperation assign
+                    when IsLocalReference(assign.Target, counter) &&
+                         Unwrap(assign.Value) is IBinaryOperation bin &&
+                         (bin.OperatorKind is BinaryOperatorKind.Add or BinaryOperatorKind.Subtract):
+                    if (IsLocalReference(bin.LeftOperand, counter) &&
+                        TryGetBoundedIntegralConstant(Unwrap(bin.RightOperand).ConstantValue, out long rightConst) &&
+                        rightConst != 0)
+                    {
+                        delta = bin.OperatorKind == BinaryOperatorKind.Add ? rightConst : -rightConst;
+                        return true;
+                    }
+
+                    if (bin.OperatorKind == BinaryOperatorKind.Add &&
+                        IsLocalReference(bin.RightOperand, counter) &&
+                        TryGetBoundedIntegralConstant(Unwrap(bin.LeftOperand).ConstantValue, out long leftConst) &&
+                        leftConst != 0)
+                    {
+                        delta = leftConst;
+                        return true;
+                    }
+
+                    return false;
+
+                default:
+                    return false;
+            }
+        }
+
+        static bool EstablishIterationBound(
+            long initialValue,
+            BinaryOperatorKind comparisonOperator,
+            long boundValue,
+            long stepDelta,
+            bool isDoWhile)
+        {
+            if (stepDelta == 0)
+            {
+                return false;
+            }
+
+            switch (comparisonOperator)
+            {
+                case BinaryOperatorKind.LessThan:
+                    if (stepDelta <= 0)
+                    {
+                        return false;
+                    }
+
+                    if (initialValue >= boundValue)
+                    {
+                        return true;
+                    }
+
+                    return ((boundValue - initialValue - 1) / stepDelta) + 1 <= MaxBoundedLoopConstant;
+
+                case BinaryOperatorKind.LessThanOrEqual:
+                    if (stepDelta <= 0)
+                    {
+                        return false;
+                    }
+
+                    if (initialValue > boundValue)
+                    {
+                        return true;
+                    }
+
+                    return ((boundValue - initialValue) / stepDelta) + 1 <= MaxBoundedLoopConstant;
+
+                case BinaryOperatorKind.GreaterThan:
+                    if (stepDelta >= 0)
+                    {
+                        return false;
+                    }
+
+                    if (initialValue <= boundValue)
+                    {
+                        return true;
+                    }
+
+                    return ((initialValue - boundValue - 1) / (-stepDelta)) + 1 <= MaxBoundedLoopConstant;
+
+                case BinaryOperatorKind.GreaterThanOrEqual:
+                    if (stepDelta >= 0)
+                    {
+                        return false;
+                    }
+
+                    if (initialValue < boundValue)
+                    {
+                        return true;
+                    }
+
+                    return ((initialValue - boundValue) / (-stepDelta)) + 1 <= MaxBoundedLoopConstant;
+
+                case BinaryOperatorKind.NotEquals:
+                    if (initialValue == boundValue)
+                    {
+                        return !isDoWhile;
+                    }
+
+                    if (boundValue > initialValue)
+                    {
+                        if (stepDelta <= 0)
+                        {
+                            return false;
+                        }
+
+                        long distance = boundValue - initialValue;
+                        return distance % stepDelta == 0 && distance / stepDelta <= MaxBoundedLoopConstant;
+                    }
+                    else
+                    {
+                        if (stepDelta >= 0)
+                        {
+                            return false;
+                        }
+
+                        long absStep = -stepDelta;
+                        long distance = initialValue - boundValue;
+                        return distance % absStep == 0 && distance / absStep <= MaxBoundedLoopConstant;
+                    }
+
+                default:
+                    return false;
+            }
+        }
+
+        static bool IsLocalModifiedInOperation(ILocalSymbol local, IOperation root)
         {
             foreach (IOperation op in EnumerateSelfAndDescendants(root))
             {
-                switch (op)
+                if (IsDirectModificationOfLocal(op, local))
                 {
-                    case IIncrementOrDecrementOperation incDec
-                        when Unwrap(incDec.Target) is ILocalReferenceOperation targetLocal &&
-                             SymbolEqualityComparer.Default.Equals(targetLocal.Local, local):
-                        return true;
+                    return true;
+                }
+            }
 
-                    case IAssignmentOperation assign
-                        when Unwrap(assign.Target) is ILocalReferenceOperation targetLocal &&
-                             SymbolEqualityComparer.Default.Equals(targetLocal.Local, local):
+            return false;
+        }
+
+        static bool IsDirectModificationOfLocal(IOperation op, ILocalSymbol local)
+        {
+            switch (op)
+            {
+                case IIncrementOrDecrementOperation incDec when IsLocalReference(incDec.Target, local):
+                    return true;
+
+                case IAssignmentOperation assign when IsLocalModifiedByAssignmentTarget(assign.Target, local):
+                    return true;
+
+                case IArgumentOperation { Parameter.RefKind: RefKind.Ref or RefKind.Out } arg
+                    when IsLocalReference(arg.Value, local):
+                    return true;
+
+                case IAddressOfOperation addr when IsLocalReference(addr.Reference, local):
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        static bool IsLocalModifiedByAssignmentTarget(IOperation target, ILocalSymbol local)
+        {
+            IOperation unwrapped = Unwrap(target);
+            if (IsLocalReference(unwrapped, local))
+            {
+                return true;
+            }
+
+            if (unwrapped is ITupleOperation tupleOp)
+            {
+                foreach (IOperation element in tupleOp.Elements)
+                {
+                    if (IsLocalModifiedByAssignmentTarget(element, local))
+                    {
                         return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        static bool IsLocalReference(IOperation operation, ILocalSymbol local)
+        {
+            return Unwrap(operation) is ILocalReferenceOperation localRef &&
+                SymbolEqualityComparer.Default.Equals(localRef.Local, local);
+        }
+
+        static IOperation GetRootOperation(IOperation operation)
+        {
+            IOperation current = operation;
+            while (current.Parent is not null)
+            {
+                current = current.Parent;
+            }
+
+            return current;
+        }
+
+        static bool IsInsideOperation(IOperation candidate, IOperation container)
+        {
+            for (IOperation? current = candidate; current is not null; current = current.Parent)
+            {
+                if (ReferenceEquals(current, container))
+                {
+                    return true;
                 }
             }
 
@@ -288,6 +743,28 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             }
         }
 
+        static IOperation UnwrapDelegate(IOperation operation)
+        {
+            IOperation current = operation;
+            while (true)
+            {
+                switch (current)
+                {
+                    case IConversionOperation conv:
+                        current = conv.Operand;
+                        break;
+                    case IParenthesizedOperation paren:
+                        current = paren.Operand;
+                        break;
+                    case IDelegateCreationOperation delegateCreation:
+                        current = delegateCreation.Target;
+                        break;
+                    default:
+                        return current;
+                }
+            }
+        }
+
         void AnalyzeWhileStatement(SemanticModel semanticModel, WhileStatementSyntax whileStatement, string orchestrationName, Action<Diagnostic> reportDiagnostic)
         {
             if (semanticModel.GetOperation(whileStatement) is not IWhileLoopOperation whileLoop || whileLoop.Body is null)
@@ -296,12 +773,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             }
 
             if (IsConstantFalse(whileLoop.Condition) ||
-                IsBoundedByCompileTimeConstantCounter(semanticModel, whileLoop.Condition, whileLoop.Body, ImmutableArray<IOperation>.Empty))
+                IsBoundedByCompileTimeConstantCounter(semanticModel, whileLoop.Condition, whileLoop))
             {
                 return;
             }
 
-            if (this.HasUnboundedHistoryGrowth(semanticModel, whileLoop.Body))
+            if (this.HasUnboundedHistoryGrowth(semanticModel, [whileLoop.Condition, whileLoop.Body]))
             {
                 reportDiagnostic(Diagnostic.Create(Rule, whileStatement.WhileKeyword.GetLocation(), orchestrationName));
             }
@@ -315,12 +792,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             }
 
             if (IsConstantFalse(doLoop.Condition) ||
-                IsBoundedByCompileTimeConstantCounter(semanticModel, doLoop.Condition, doLoop.Body, ImmutableArray<IOperation>.Empty))
+                IsBoundedByCompileTimeConstantCounter(semanticModel, doLoop.Condition, doLoop))
             {
                 return;
             }
 
-            if (this.HasUnboundedHistoryGrowth(semanticModel, doLoop.Body))
+            if (this.HasUnboundedHistoryGrowth(semanticModel, [doLoop.Body, doLoop.Condition]))
             {
                 reportDiagnostic(Diagnostic.Create(Rule, doStatement.DoKeyword.GetLocation(), orchestrationName));
             }
@@ -334,38 +811,74 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             }
 
             if (IsConstantFalse(forLoop.Condition) ||
-                IsBoundedByCompileTimeConstantCounter(semanticModel, forLoop.Condition, forLoop.Body, forLoop.AtLoopBottom))
+                IsBoundedByCompileTimeConstantCounter(semanticModel, forLoop.Condition, forLoop))
             {
                 return;
             }
 
-            if (this.HasUnboundedHistoryGrowth(semanticModel, forLoop.Body))
+            List<IOperation?> repeatedOperations = [forLoop.Condition, forLoop.Body, .. forLoop.AtLoopBottom];
+            if (this.HasUnboundedHistoryGrowth(semanticModel, repeatedOperations))
             {
                 reportDiagnostic(Diagnostic.Create(Rule, forStatement.ForKeyword.GetLocation(), orchestrationName));
             }
         }
 
-        bool HasUnboundedHistoryGrowth(SemanticModel semanticModel, IOperation loopBody)
+        bool HasUnboundedHistoryGrowth(SemanticModel semanticModel, IEnumerable<IOperation?> loopOperations)
         {
             bool hasHistoryGrowingCall = false;
             bool hasContinueAsNew = false;
             HashSet<IMethodSymbol> visitedMethods = new(SymbolEqualityComparer.Default);
+            HashSet<ILocalSymbol> visitedDelegateLocals = new(SymbolEqualityComparer.Default);
 
-            this.InspectOperationTree(semanticModel, loopBody, visitedMethods, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+            foreach (IOperation? operation in loopOperations)
+            {
+                if (operation is null)
+                {
+                    continue;
+                }
+
+                this.InspectOperation(semanticModel, operation, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+
+                if (hasHistoryGrowingCall && hasContinueAsNew)
+                {
+                    break;
+                }
+            }
 
             return hasHistoryGrowingCall && !hasContinueAsNew;
+        }
+
+        void InspectOperation(
+            SemanticModel semanticModel,
+            IOperation operation,
+            HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
+            ref bool hasHistoryGrowingCall,
+            ref bool hasContinueAsNew)
+        {
+            if (operation is IInvocationOperation invocation)
+            {
+                this.InspectInvocation(semanticModel, invocation, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                if (hasHistoryGrowingCall && hasContinueAsNew)
+                {
+                    return;
+                }
+            }
+
+            this.InspectOperationTree(semanticModel, operation, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
         }
 
         void InspectOperationTree(
             SemanticModel semanticModel,
             IOperation rootOperation,
             HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
             ref bool hasHistoryGrowingCall,
             ref bool hasContinueAsNew)
         {
             foreach (IOperation child in rootOperation.ChildOperations)
             {
-                // Declarations of lambdas or local functions inside a loop are not executed unless invoked.
+                // Declarations of lambdas or local functions inside a loop are not executed unless invoked or consumed.
                 if (child is IAnonymousFunctionOperation or ILocalFunctionOperation)
                 {
                     continue;
@@ -373,7 +886,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
 
                 if (child is IInvocationOperation invocation)
                 {
-                    this.InspectInvocation(semanticModel, invocation, visitedMethods, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    this.InspectInvocation(semanticModel, invocation, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
                 }
 
                 if (hasHistoryGrowingCall && hasContinueAsNew)
@@ -381,7 +894,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                     return;
                 }
 
-                this.InspectOperationTree(semanticModel, child, visitedMethods, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                this.InspectOperationTree(semanticModel, child, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
 
                 if (hasHistoryGrowingCall && hasContinueAsNew)
                 {
@@ -394,6 +907,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             SemanticModel semanticModel,
             IInvocationOperation invocation,
             HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
             ref bool hasHistoryGrowingCall,
             ref bool hasContinueAsNew)
         {
@@ -411,15 +925,136 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                 return;
             }
 
+            if (targetMethod.MethodKind == MethodKind.DelegateInvoke && invocation.Instance is not null)
+            {
+                this.InspectDelegateTarget(semanticModel, invocation.Instance, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                if (hasHistoryGrowingCall && hasContinueAsNew)
+                {
+                    return;
+                }
+            }
+
+            foreach (IArgumentOperation argument in invocation.Arguments)
+            {
+                this.InspectDelegateTarget(semanticModel, argument.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                if (hasHistoryGrowingCall && hasContinueAsNew)
+                {
+                    return;
+                }
+            }
+
+            this.InspectMethodSymbol(semanticModel, targetMethod, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+        }
+
+        void InspectDelegateTarget(
+            SemanticModel semanticModel,
+            IOperation candidate,
+            HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
+            ref bool hasHistoryGrowingCall,
+            ref bool hasContinueAsNew)
+        {
+            IOperation unwrapped = UnwrapDelegate(candidate);
+            switch (unwrapped)
+            {
+                case IAnonymousFunctionOperation anonymousFunction:
+                    this.InspectOperation(semanticModel, anonymousFunction.Body, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    break;
+
+                case IMethodReferenceOperation methodReference:
+                    this.InspectMethodSymbol(semanticModel, methodReference.Method, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    break;
+
+                case ILocalReferenceOperation localReference
+                    when localReference.Local.Type?.TypeKind == TypeKind.Delegate &&
+                         visitedDelegateLocals.Add(localReference.Local):
+                    this.InspectDelegateLocalAssignments(semanticModel, localReference.Local, localReference, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    break;
+
+                case IConditionalOperation conditional:
+                    this.InspectDelegateTarget(semanticModel, conditional.WhenTrue, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    if (hasHistoryGrowingCall && hasContinueAsNew && conditional.WhenFalse is not null)
+                    {
+                        return;
+                    }
+
+                    if (conditional.WhenFalse is not null)
+                    {
+                        this.InspectDelegateTarget(semanticModel, conditional.WhenFalse, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    }
+
+                    break;
+
+                case ICoalesceOperation coalesce:
+                    this.InspectDelegateTarget(semanticModel, coalesce.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    if (!(hasHistoryGrowingCall && hasContinueAsNew))
+                    {
+                        this.InspectDelegateTarget(semanticModel, coalesce.WhenNull, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    }
+
+                    break;
+            }
+        }
+
+        void InspectDelegateLocalAssignments(
+            SemanticModel semanticModel,
+            ILocalSymbol delegateLocal,
+            IOperation contextOperation,
+            HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
+            ref bool hasHistoryGrowingCall,
+            ref bool hasContinueAsNew)
+        {
+            foreach (SyntaxNode syntax in delegateLocal.DeclaringSyntaxReferences.Select(syntaxRef => syntaxRef.GetSyntax()))
+            {
+                if (syntax is VariableDeclaratorSyntax { Initializer.Value: ExpressionSyntax initExpr } &&
+                    this.Compilation.ContainsSyntaxTree(syntax.SyntaxTree))
+                {
+                    SemanticModel declModel = semanticModel.SyntaxTree == syntax.SyntaxTree
+                        ? semanticModel
+                        : this.Compilation.GetSemanticModel(syntax.SyntaxTree);
+                    IOperation? initOp = declModel.GetOperation(initExpr);
+                    if (initOp is not null)
+                    {
+                        this.InspectDelegateTarget(declModel, initOp, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                        if (hasHistoryGrowingCall && hasContinueAsNew)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            IOperation rootOperation = GetRootOperation(contextOperation);
+            foreach (IOperation op in EnumerateSelfAndDescendants(rootOperation))
+            {
+                if (op is ISimpleAssignmentOperation assign && IsLocalReference(assign.Target, delegateLocal))
+                {
+                    this.InspectDelegateTarget(semanticModel, assign.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    if (hasHistoryGrowingCall && hasContinueAsNew)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        void InspectMethodSymbol(
+            SemanticModel semanticModel,
+            IMethodSymbol targetMethod,
+            HashSet<IMethodSymbol> visitedMethods,
+            HashSet<ILocalSymbol> visitedDelegateLocals,
+            ref bool hasHistoryGrowingCall,
+            ref bool hasContinueAsNew)
+        {
             IMethodSymbol methodDefinition = targetMethod.OriginalDefinition;
             if (!visitedMethods.Add(methodDefinition))
             {
                 return;
             }
 
-            foreach (SyntaxReference syntaxRef in methodDefinition.DeclaringSyntaxReferences)
+            foreach (SyntaxNode syntax in methodDefinition.DeclaringSyntaxReferences.Select(syntaxRef => syntaxRef.GetSyntax()))
             {
-                SyntaxNode syntax = syntaxRef.GetSyntax();
                 if (syntax is not (MethodDeclarationSyntax or LocalFunctionStatementSyntax))
                 {
                     continue;
@@ -437,7 +1072,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                 IOperation? calleeOperation = calleeModel.GetOperation(syntax);
                 if (calleeOperation is not null)
                 {
-                    this.InspectOperationTree(calleeModel, calleeOperation, visitedMethods, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    this.InspectOperationTree(calleeModel, calleeOperation, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
                 }
 
                 if (hasHistoryGrowingCall && hasContinueAsNew)

@@ -1,14 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using DurableTask.Core;
-using Grpc.Net.Client;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.DurableTask.Client;
-using Microsoft.DurableTask.Testing.Sidecar;
-using Microsoft.DurableTask.Testing.Sidecar.Grpc;
 using Microsoft.DurableTask.Worker;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -17,48 +10,48 @@ using Microsoft.Extensions.Logging;
 namespace Microsoft.DurableTask.Testing;
 
 /// <summary>
-/// In-process test host for testing class-based durable task orchestrations and activities
-/// without requiring any external backend (Azure Storage, SQL, etc).
+/// In-process test host for testing durable task orchestrations, activities, and entities
+/// directly in memory without requiring gRPC or any external backend.
 /// </summary>
 public sealed class DurableTaskTestHost : IAsyncDisposable
 {
-    readonly IHost sidecarHost;
     readonly IHost workerHost;
-    readonly GrpcChannel grpcChannel;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DurableTaskTestHost"/> class.
     /// </summary>
-    /// <param name="sidecarHost">The gRPC sidecar host.</param>
-    /// <param name="workerHost">The worker host.</param>
-    /// <param name="grpcChannel">The gRPC channel.</param>
+    /// <param name="workerHost">The host running the in-memory worker and backend.</param>
+    /// <param name="backend">The in-memory backend.</param>
     /// <param name="client">The durable task client.</param>
-    public DurableTaskTestHost(IHost sidecarHost, IHost workerHost, GrpcChannel grpcChannel, DurableTaskClient client)
+    public DurableTaskTestHost(IHost workerHost, InMemoryDurableTaskBackend backend, DurableTaskClient client)
     {
-        this.sidecarHost = sidecarHost;
         this.workerHost = workerHost;
-        this.grpcChannel = grpcChannel;
+        this.Backend = backend;
         this.Client = client;
     }
 
     /// <summary>
-    /// Gets the durable task client for scheduling and managing orchestrations.
+    /// Gets the durable task client for scheduling and managing orchestrations and entities.
     /// </summary>
     public DurableTaskClient Client { get; }
 
     /// <summary>
+    /// Gets the underlying in-memory backend instance.
+    /// </summary>
+    public InMemoryDurableTaskBackend Backend { get; }
+
+    /// <summary>
     /// Gets the service provider from the worker host.
-    /// Use this to resolve services registered via <see cref="DurableTaskTestHostOptions.ConfigureServices"/>.
     /// </summary>
     public IServiceProvider Services => this.workerHost.Services;
 
     /// <summary>
-    /// Starts a new in-process test host with the specified orchestrators and activities.
+    /// Starts a new in-process test host with the specified tasks.
     /// </summary>
-    /// <param name="registry">Action to configure the task registry by adding orchestrators and activities.</param>
+    /// <param name="registry">Action to configure the task registry by adding orchestrators, activities, and entities.</param>
     /// <param name="options">Optional configuration options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A running test host ready to execute orchestrations.</returns>
+    /// <returns>A running test host ready to execute durable tasks in memory.</returns>
     public static async Task<DurableTaskTestHost> StartAsync(
         Action<DurableTaskRegistry> registry,
         DurableTaskTestHostOptions? options = null,
@@ -66,101 +59,35 @@ public sealed class DurableTaskTestHost : IAsyncDisposable
     {
         options ??= new DurableTaskTestHostOptions();
 
-        // Create in-memory orchestration service
-        var orchestrationService = new InMemoryOrchestrationService(options.LoggerFactory);
-
-        // Start gRPC sidecar server in-process
-        string address = options.Port.HasValue
-            ? $"http://localhost:{options.Port.Value}"
-            : $"http://localhost:{Random.Shared.Next(30000, 40000)}";
-
-        IHost sidecarHost = Host.CreateDefaultBuilder()
-            .ConfigureWebHostDefaults(webBuilder =>
-            {
-                webBuilder.UseUrls(address);
-                webBuilder.ConfigureKestrel(kestrelOptions =>
-                {
-                    // Configure for HTTP/2 (required for gRPC)
-                    kestrelOptions.ConfigureEndpointDefaults(listenOptions =>
-                        listenOptions.Protocols = HttpProtocols.Http2);
-                });
-
-                webBuilder.ConfigureServices(services =>
-                {
-                    services.AddGrpc();
-                    services.AddSingleton<IOrchestrationService>(orchestrationService);
-                    services.AddSingleton<IOrchestrationServiceClient>(orchestrationService);
-                    services.AddSingleton<TaskHubGrpcServer>();
-                });
-
-                webBuilder.Configure(app =>
-                {
-                    app.UseRouting();
-                    app.UseEndpoints(endpoints =>
-                    {
-                        endpoints.MapGrpcService<TaskHubGrpcServer>();
-                    });
-                });
-            })
-            .Build();
-
-        await sidecarHost.StartAsync(cancellationToken);
-        var grpcChannel = GrpcChannel.ForAddress(address);
-
-        // Create worker host with user's orchestrators and activities
-        var workerHost = Host.CreateDefaultBuilder()
+        IHost workerHost = Host.CreateDefaultBuilder()
             .ConfigureLogging(logging =>
             {
                 logging.ClearProviders();
-                if (options.LoggerFactory != null)
+                if (options.LoggerFactory is not null)
                 {
                     logging.Services.AddSingleton(options.LoggerFactory);
                 }
             })
             .ConfigureServices(services =>
             {
-                // Allow user to register their own services FIRST
-                // This ensures their services are available when activities are resolved
                 options.ConfigureServices?.Invoke(services);
-
-                // Register worker that connects to our in-process sidecar
-                services.AddDurableTaskWorker(builder =>
-                {
-                    builder.UseGrpc(grpcChannel);
-                    builder.AddTasks(registry);
-                });
-
-                // Register client that connects to the same sidecar
-                services.AddDurableTaskClient(builder =>
-                {
-                    builder.UseGrpc(grpcChannel);
-                    builder.RegisterDirectly();
-                });
+                services.AddInMemoryDurableTask(registry, options.ConfigureWorker, options.ConfigureClient);
             })
             .Build();
 
-        await workerHost.StartAsync(cancellationToken);
+        await workerHost.StartAsync(cancellationToken).ConfigureAwait(false);
 
-        // Get the client from the worker host
-        var client = workerHost.Services.GetRequiredService<DurableTaskClient>();
-
-        return new DurableTaskTestHost(sidecarHost, workerHost, grpcChannel, client);
+        DurableTaskClient client = workerHost.Services.GetRequiredService<DurableTaskClient>();
+        InMemoryDurableTaskBackend backend = workerHost.Services.GetRequiredService<InMemoryDurableTaskBackend>();
+        return new DurableTaskTestHost(workerHost, backend, client);
     }
 
-    /// <summary>
-    /// Clean up all resources.
-    /// </summary>
-    /// <returns>A task representing the asynchronous dispose operation.</returns>
+    /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
-        await this.workerHost.StopAsync();
+        await this.workerHost.StopAsync().ConfigureAwait(false);
+        await this.Backend.DisposeAsync().ConfigureAwait(false);
         this.workerHost.Dispose();
-
-        await this.grpcChannel.ShutdownAsync();
-        this.grpcChannel.Dispose();
-
-        await this.sidecarHost.StopAsync();
-        this.sidecarHost.Dispose();
     }
 }
 
@@ -170,20 +97,22 @@ public sealed class DurableTaskTestHost : IAsyncDisposable
 public class DurableTaskTestHostOptions
 {
     /// <summary>
-    /// Gets or sets the specific port to use for the gRPC sidecar.
-    /// If not set, a random port between 30000-40000 will be used.
-    /// </summary>
-    public int? Port { get; set; }
-
-    /// <summary>
     /// Gets or sets an optional logger factory for capturing logs during tests.
-    /// Null by default.
     /// </summary>
     public ILoggerFactory? LoggerFactory { get; set; }
 
     /// <summary>
     /// Gets or sets an optional callback to configure additional services in the worker host's DI container.
-    /// Use this to register services that your activities and orchestrators depend on.
     /// </summary>
     public Action<IServiceCollection>? ConfigureServices { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional callback to configure worker options.
+    /// </summary>
+    public Action<DurableTaskWorkerOptions>? ConfigureWorker { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional callback to configure client options.
+    /// </summary>
+    public Action<DurableTaskClientOptions>? ConfigureClient { get; set; }
 }

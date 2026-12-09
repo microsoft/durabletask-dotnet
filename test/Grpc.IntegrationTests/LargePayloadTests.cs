@@ -10,13 +10,11 @@ using Grpc.Core.Interceptors;
 using Microsoft.DurableTask.Client;
 using Microsoft.DurableTask;
 using Microsoft.DurableTask.Converters;
-using Microsoft.DurableTask.Testing.Sidecar;
 using Microsoft.DurableTask.Worker;
 using Microsoft.DurableTask.Worker.Grpc;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Xunit.Abstractions;
-using IOrchestrationService = global::DurableTask.Core.IOrchestrationService;
 using P = Microsoft.DurableTask.Protobuf;
 
 namespace Microsoft.DurableTask.Grpc.Tests;
@@ -30,7 +28,7 @@ public class LargePayloadTests(ITestOutputHelper output, GrpcSidecarFixture side
     public async Task HydrationFailure_KeepsHealthyActivitiesOnSameStreamAsync(int storageStatus)
     {
         // Arrange
-        using GrpcSidecarFixture isolatedSidecar = new(new TwoActivitySlotService());
+        using GrpcSidecarFixture isolatedSidecar = new();
         string token = $"test-blob://missing-{Guid.NewGuid():N}";
         TaskName orchestration = nameof(HydrationFailure_KeepsHealthyActivitiesOnSameStreamAsync);
         TaskName activity = "HydrationActivity";
@@ -649,7 +647,7 @@ public class LargePayloadTests(ITestOutputHelper output, GrpcSidecarFixture side
         Assert.True(workerStore.DownloadCount >= 1);
 
         // validate uploaded payloads include the activity input and output forms
-        string expectedActivityInputJson = JsonSerializer.Serialize(new[] { largeParam });
+        string expectedActivityInputJson = JsonSerializer.Serialize(largeParam);
         string expectedActivityOutputJson = JsonSerializer.Serialize(largeParam + largeParam);
         Assert.Contains(expectedActivityInputJson, workerStore.uploadedPayloads);
         Assert.Contains(expectedActivityOutputJson, workerStore.uploadedPayloads);
@@ -923,31 +921,6 @@ public class LargePayloadTests(ITestOutputHelper output, GrpcSidecarFixture side
         Assert.Equal(0, Volatile.Read(ref activitiesRun));
     }
 
-    [Fact]
-    public async Task LegacyChunkSize_DoesNotLimitInlineResponses()
-    {
-        const int PayloadBytes = 2 * 1024 * 1024;
-        TaskName orchestratorName = nameof(LegacyChunkSize_DoesNotLimitInlineResponses);
-        TaskName activityName = "GetInputLength";
-        await using HostTestLifetime server = await this.StartWorkerAsync(worker =>
-        {
-#pragma warning disable CS0618 // Check that the old setting has no effect.
-            worker.UseGrpc(options => options.CompleteOrchestrationWorkItemChunkSizeInBytes = 1024 * 1024);
-#pragma warning restore CS0618
-            worker.AddTasks(tasks => tasks
-                .AddOrchestratorFunc(orchestratorName, context =>
-                    context.CallActivityAsync<int>(activityName, new string('A', PayloadBytes)))
-                .AddActivityFunc<string, int>(activityName, (_, input) => Task.FromResult(input.Length)));
-        });
-
-        string instanceId = await server.Client.ScheduleNewOrchestrationInstanceAsync(orchestratorName);
-        OrchestrationMetadata result = await server.Client.WaitForInstanceCompletionAsync(
-            instanceId, getInputsAndOutputs: true, this.TimeoutToken);
-
-        Assert.Equal(OrchestrationRuntimeStatus.Completed, result.RuntimeStatus);
-        Assert.Equal(PayloadBytes, result.ReadOutputAs<int>());
-    }
-
     // Externalization lets a 5 MiB result pass through the worker and client.
     [Fact]
     public async Task LargeActivityOutput_ExceedsGrpcLimit_ExternalizesSuccessfully()
@@ -992,11 +965,6 @@ public class LargePayloadTests(ITestOutputHelper output, GrpcSidecarFixture side
         Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
         string? output = completed.ReadOutputAs<string>();
         Assert.Equal(largeOutput, output);
-    }
-
-    sealed class TwoActivitySlotService : InMemoryOrchestrationService, IOrchestrationService
-    {
-        int IOrchestrationService.MaxConcurrentTaskActivityWorkItems => 2;
     }
 
     sealed class ForwardingStreamInterceptor : Interceptor

@@ -1,0 +1,3 @@
+- v2.0.0-preview.1: Target `net10.0`, remove `DurableTask.Core` dependency, and execute orchestrations, activities, and entities via the native `Microsoft.DurableTask.Worker` executors.
+- Use explicit entity history events and actions only (remove legacy JSON entity encoding and v1 `EntityRequest` dispatch).
+- Remove `DualCategoryLogger`, `IOrchestrationFilter`, and obsolete `CompleteOrchestrationWorkItemChunkSizeInBytes` members.

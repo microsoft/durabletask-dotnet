@@ -243,7 +243,6 @@ public class ExecuteWithRetryTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
 
         GrpcDurableTaskWorker worker = new(
@@ -253,7 +252,6 @@ public class ExecuteWithRetryTests
             workerOptions: new OptionsMonitorStub<DurableTaskWorkerOptions>(workerOptions),
             services: Mock.Of<IServiceProvider>(),
             loggerFactory: loggerFactory,
-            orchestrationFilter: null,
             exceptionPropertiesProvider: null);
 
         CallInvoker callInvoker = Mock.Of<CallInvoker>();
@@ -264,7 +262,7 @@ public class ExecuteWithRetryTests
             processorType,
             BindingFlags.Public | BindingFlags.Instance,
             binder: null,
-            args: new object?[] { worker, client, null, null },
+            args: new object?[] { worker, client, null },
             culture: null)!;
     }
 

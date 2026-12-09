@@ -226,7 +226,6 @@ public class ExternalizedPayloadsInterceptorTests
                 NullLoggerFactory.Instance,
                 null,
                 null,
-                null,
             })!;
 
         MethodInfo getCallInvoker = workerType.GetMethod(

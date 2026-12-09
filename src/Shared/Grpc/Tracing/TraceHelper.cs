@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics;
-using DurableTask.Core.Command;
 using Google.Protobuf.WellKnownTypes;
 using P = Microsoft.DurableTask.Protobuf;
 
@@ -331,19 +330,21 @@ static class TraceHelper
     /// <summary>
     /// Emits a new trace activity for events raised from the worker.
     /// </summary>
-    /// <param name="eventRaisedEvent">The associated <see cref="SendEventOrchestratorAction"/>.</param>
-    /// <param name="instanceId">The instance ID of the associated orchestration.</param>
-    /// <param name="executionId">The execution ID of the associated orchestration.</param>
+    /// <param name="eventName">The event name.</param>
+    /// <param name="targetInstanceId">The target orchestration instance ID.</param>
+    /// <param name="instanceId">The instance ID of the source orchestration.</param>
+    /// <param name="executionId">The execution ID of the source orchestration.</param>
     /// <returns>
-    /// Returns a newly started <see cref="Activity"/> with (task) activity and orchestration-specific metadata.
+    /// Returns a newly started <see cref="Activity"/> with event-specific metadata.
     /// </returns>
     public static Activity? StartTraceActivityForEventRaisedFromWorker(
-        SendEventOrchestratorAction eventRaisedEvent,
+        string? eventName,
+        string? targetInstanceId,
         string? instanceId,
         string? executionId)
     {
         Activity? newActivity = ActivityTraceSource.StartActivity(
-            CreateSpanName(TraceActivityConstants.OrchestrationEvent, eventRaisedEvent.EventName, null),
+            CreateSpanName(TraceActivityConstants.OrchestrationEvent, eventName ?? string.Empty, null),
             kind: ActivityKind.Producer,
             parentContext: Activity.Current?.Context ?? default);
 
@@ -353,13 +354,13 @@ static class TraceHelper
         }
 
         newActivity.AddTag(Schema.Task.Type, TraceActivityConstants.Event);
-        newActivity.AddTag(Schema.Task.Name, eventRaisedEvent.EventName);
+        newActivity.AddTag(Schema.Task.Name, eventName);
         newActivity.AddTag(Schema.Task.InstanceId, instanceId);
         newActivity.AddTag(Schema.Task.ExecutionId, executionId);
 
-        if (!string.IsNullOrEmpty(eventRaisedEvent.Instance?.InstanceId))
+        if (!string.IsNullOrEmpty(targetInstanceId))
         {
-            newActivity.AddTag(Schema.Task.EventTargetInstanceId, eventRaisedEvent.Instance!.InstanceId);
+            newActivity.AddTag(Schema.Task.EventTargetInstanceId, targetInstanceId);
         }
 
         return newActivity;

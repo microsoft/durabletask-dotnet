@@ -72,7 +72,6 @@ public static class InternalOptionsExtensions
     public static void ConfigureForAzureManaged(this GrpcDurableTaskWorkerOptions options)
     {
         options.ReconnectOnUnconfirmedAbandonment = true;
-        options.Internal.ConvertOrchestrationEntityEvents = true;
         options.Internal.InsertEntityUnlocksOnCompletion = true;
     }
 

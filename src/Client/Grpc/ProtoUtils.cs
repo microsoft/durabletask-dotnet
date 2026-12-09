@@ -111,7 +111,6 @@ public static class ProtoUtils
     internal static P.OrchestrationStatus ToGrpcStatus(this OrchestrationRuntimeStatus status)
         => status switch
         {
-            OrchestrationRuntimeStatus.Canceled => P.OrchestrationStatus.Canceled,
             OrchestrationRuntimeStatus.Completed => P.OrchestrationStatus.Completed,
             OrchestrationRuntimeStatus.ContinuedAsNew => P.OrchestrationStatus.ContinuedAsNew,
             OrchestrationRuntimeStatus.Failed => P.OrchestrationStatus.Failed,

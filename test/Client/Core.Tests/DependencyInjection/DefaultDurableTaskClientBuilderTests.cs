@@ -77,7 +77,7 @@ public class DefaultDurableTaskClientBuilderTests
             throw new NotImplementedException();
         }
 
-        public override Task<OrchestrationMetadata?> GetInstancesAsync(
+        public override Task<OrchestrationMetadata?> GetInstanceAsync(
             string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default)
         {
             throw new NotImplementedException();

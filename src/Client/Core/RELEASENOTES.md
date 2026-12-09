@@ -1,1 +1,4 @@
+- v2.0.0-preview.1: Target `net10.0` and remove `DurableTask.Core` types from the client contract.
+- Update `DurableTaskClient.GetOrchestrationHistoryAsync` to return `Task<IReadOnlyList<HistoryEvent>>` using native `Microsoft.DurableTask.History` records.
+- Remove `GetInstancesAsync` (make `GetInstanceAsync` abstract) and remove `DurableTaskClientOptions.EnableEntitySupport` (entities are always enabled).
 - Add new `IDurableTaskClientBuilder AddDurableTaskClient(IServiceCollection, string?)` API

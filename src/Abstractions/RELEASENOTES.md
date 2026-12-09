@@ -1,1 +1,3 @@
-- Microsoft.Azure.DurableTask.Core dependency increased to `3.0.0`
+- v2.0.0-preview.1: Target `net10.0` and remove the `Microsoft.Azure.DurableTask.Core` dependency.
+- Add immutable native history records (`Microsoft.DurableTask.History`), `OrchestrationAlreadyExistsException`, `NonDeterministicOrchestrationException`, and move `OrchestrationRuntimeStatus` into `Microsoft.DurableTask`.
+- Remove obsolete v1 APIs (`RetryPolicy.Handle`, `RetryPolicy.HandleAsync`, `TaskFailedException.IsCausedByException<T>()`, `TaskName.Version`, `OrchestrationRuntimeStatus.Canceled`) and v1 binary-compat shims.

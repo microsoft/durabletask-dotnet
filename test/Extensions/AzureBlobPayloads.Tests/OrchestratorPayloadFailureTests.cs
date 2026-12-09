@@ -155,7 +155,6 @@ public sealed class OrchestratorPayloadFailureTests
         services.AddSingleton(store.Object);
         services.AddDurableTaskWorker(builder =>
         {
-            builder.Configure(options => options.EnableEntitySupport = true);
             builder.UseGrpc(options =>
             {
                 options.CallInvoker = invoker.Object;

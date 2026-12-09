@@ -33,42 +33,6 @@ public sealed partial class DurableTaskRegistry
         = new Dictionary<TaskName, Func<IServiceProvider, ITaskEntity>>();
 
     /// <summary>
-    /// Gets the currently registered orchestrators as a name-keyed enumeration. One entry per
-    /// registration; multi-version registrations appear as multiple entries sharing the same
-    /// <see cref="TaskName"/>.
-    /// </summary>
-    /// <remarks>
-    /// This shape preserves binary compatibility with the currently shipped
-    /// <c>Microsoft.Azure.Functions.Worker.Extensions.DurableTask</c> 1.4.0, which reflects on this
-    /// property and casts it to
-    /// <see cref="IEnumerable{T}"/> of
-    /// <see cref="KeyValuePair{TKey, TValue}"/> of <see cref="TaskName"/> and
-    /// <c>Func&lt;IServiceProvider, ITaskOrchestrator&gt;</c>. Internal SDK code should use
-    /// <see cref="OrchestratorsByVersion"/>; external code should use <see cref="GetOrchestrators"/>.
-    /// </remarks>
-    internal IEnumerable<KeyValuePair<TaskName, Func<IServiceProvider, ITaskOrchestrator>>> Orchestrators
-        => this.OrchestratorsByVersion.Select(kvp =>
-            new KeyValuePair<TaskName, Func<IServiceProvider, ITaskOrchestrator>>(new TaskName(kvp.Key.Name), kvp.Value));
-
-    /// <summary>
-    /// Gets the currently registered activities as a name-keyed enumeration. One entry per
-    /// registration; multi-version registrations appear as multiple entries sharing the same
-    /// <see cref="TaskName"/>.
-    /// </summary>
-    /// <remarks>
-    /// This shape preserves binary compatibility with the currently shipped
-    /// <c>Microsoft.Azure.Functions.Worker.Extensions.DurableTask</c> 1.4.0, which reflects on this
-    /// property and casts it to
-    /// <see cref="IEnumerable{T}"/> of
-    /// <see cref="KeyValuePair{TKey, TValue}"/> of <see cref="TaskName"/> and
-    /// <c>Func&lt;IServiceProvider, ITaskActivity&gt;</c>. Internal SDK code should use
-    /// <see cref="ActivitiesByVersion"/>; external code should use <see cref="GetActivities"/>.
-    /// </remarks>
-    internal IEnumerable<KeyValuePair<TaskName, Func<IServiceProvider, ITaskActivity>>> Activities
-        => this.ActivitiesByVersion.Select(kvp =>
-            new KeyValuePair<TaskName, Func<IServiceProvider, ITaskActivity>>(new TaskName(kvp.Key.Name), kvp.Value));
-
-    /// <summary>
     /// Enumerates the registered orchestrators. One entry per registration; multi-version
     /// registrations appear as multiple entries sharing the same <see cref="TaskName"/>.
     /// </summary>
@@ -77,7 +41,8 @@ public sealed partial class DurableTaskRegistry
     /// orchestrator <see cref="TaskName"/> and the value is the factory delegate.
     /// </returns>
     public IEnumerable<KeyValuePair<TaskName, Func<IServiceProvider, ITaskOrchestrator>>> GetOrchestrators()
-        => this.Orchestrators;
+        => this.OrchestratorsByVersion.Select(kvp =>
+            new KeyValuePair<TaskName, Func<IServiceProvider, ITaskOrchestrator>>(new TaskName(kvp.Key.Name), kvp.Value));
 
     /// <summary>
     /// Enumerates the registered activities. One entry per registration; multi-version
@@ -88,7 +53,8 @@ public sealed partial class DurableTaskRegistry
     /// activity <see cref="TaskName"/> and the value is the factory delegate.
     /// </returns>
     public IEnumerable<KeyValuePair<TaskName, Func<IServiceProvider, ITaskActivity>>> GetActivities()
-        => this.Activities;
+        => this.ActivitiesByVersion.Select(kvp =>
+            new KeyValuePair<TaskName, Func<IServiceProvider, ITaskActivity>>(new TaskName(kvp.Key.Name), kvp.Value));
 
     /// <summary>
     /// Enumerates the registered entities.

@@ -146,21 +146,6 @@ public record SubOrchestrationOptions : TaskOptions
     /// Gets the orchestration instance ID.
     /// </summary>
     public string? InstanceId { get; init; }
-
-    /// <summary>
-    /// Gets the version to associate with the sub-orchestration instance.
-    /// </summary>
-    /// <remarks>
-    /// Forwards to <see cref="TaskOptions.Version"/>. This property is declared on the derived
-    /// record to preserve binary compatibility with assemblies compiled against earlier SDK versions
-    /// that declared <c>SubOrchestrationOptions.Version</c> directly. New code should prefer
-    /// <see cref="TaskOptions.Version"/>.
-    /// </remarks>
-    public new TaskVersion? Version
-    {
-        get => base.Version;
-        init => base.Version = value;
-    }
 }
 
 /// <summary>
@@ -171,19 +156,17 @@ public record StartOrchestrationOptions
     /// <summary>
     /// Initializes a new instance of the <see cref="StartOrchestrationOptions"/> class.
     /// </summary>
-    /// <param name="InstanceId">
+    /// <param name="instanceId">
     /// The unique ID of the orchestration instance to schedule. If not specified, a new GUID value is used.
     /// </param>
-    /// <param name="StartAt">
+    /// <param name="startAt">
     /// The time when the orchestration instance should start executing. If not specified or if a date-time in the past
     /// is specified, the orchestration instance will be scheduled immediately.
     /// </param>
-#pragma warning disable SA1313 // Parameter names should begin with lower-case letter - using PascalCase to maintain backward compatibility with positional record syntax
-    public StartOrchestrationOptions(string? InstanceId = null, DateTimeOffset? StartAt = null)
-#pragma warning restore SA1313
+    public StartOrchestrationOptions(string? instanceId = null, DateTimeOffset? startAt = null)
     {
-        this.InstanceId = InstanceId;
-        this.StartAt = StartAt;
+        this.InstanceId = instanceId;
+        this.StartAt = startAt;
     }
 
     /// <summary>

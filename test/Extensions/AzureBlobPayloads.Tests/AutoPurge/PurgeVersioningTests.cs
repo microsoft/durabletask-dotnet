@@ -71,7 +71,7 @@ public class PurgeVersioningTests(ITestOutputHelper output)
         Assert.NotNull(scheduled);
         Assert.Equal(nameof(GetLargePayloadTombstonesActivity), scheduled.Name);
         Assert.Equal(version, scheduled.Version ?? string.Empty);
-        Assert.Equal("[23]", scheduled.Input);
+        Assert.Equal("23", scheduled.Input);
         Assert.All(activityResults, result => Assert.Null(Assert.IsType<P.ActivityResponse>(result).FailureDetails));
         Assert.Equal(1, fixture.Invoker.FetchCount);
         Assert.Equal(1, fixture.Invoker.ReportCount);
@@ -186,22 +186,6 @@ public class PurgeVersioningTests(ITestOutputHelper output)
         Assert.Equal(0, fixture.BusinessCalls);
     }
 
-    [Fact]
-    public async Task InternalOrchestrator_StillHonorsCustomOrchestrationFilterAsync()
-    {
-        // Arrange
-        await using Fixture fixture = new(Match.Strict, Failure.Reject, rejectByCustomFilter: true);
-        await fixture.StartAsync();
-
-        // Act
-        object? result = await fixture.ProcessAsync(
-            Orchestration(nameof(BlobPurgeJobOrchestrator), "3.0", new BlobPurgeJobRunRequest(23)));
-
-        // Assert
-        Assert.IsType<P.AbandonOrchestrationTaskRequest>(result);
-        Assert.Equal(0, fixture.Invoker.FetchCount);
-    }
-
     static void AssertRejected(object? orchestrationResult, object? activityResult, Failure failure)
     {
         if (failure == Failure.Reject)
@@ -260,7 +244,7 @@ public class PurgeVersioningTests(ITestOutputHelper output)
             CompletionToken = "activity-token",
             ActivityRequest = new()
             {
-                Name = name, Version = version, TaskId = 1, Input = JsonDataConverter.Default.Serialize(new[] { input }),
+                Name = name, Version = version, TaskId = 1, Input = JsonDataConverter.Default.Serialize(input),
                 OrchestrationInstance = new() { InstanceId = "version-test", ExecutionId = "execution" },
             },
         };
@@ -272,7 +256,7 @@ public class PurgeVersioningTests(ITestOutputHelper output)
         readonly IHostedService worker;
         TaskCompletionSource activityFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Fixture(Match match, Failure failure, bool enabled = true, bool withAnotherWorker = false, bool rejectByCustomFilter = false)
+        public Fixture(Match match, Failure failure, bool enabled = true, bool withAnotherWorker = false)
         {
             this.Versioning = new() { Version = "2.0", MatchStrategy = match, FailureStrategy = failure };
             this.Store.Setup(store => store.DeleteAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -321,16 +305,6 @@ public class PurgeVersioningTests(ITestOutputHelper output)
                         registry.AddActivity(name, _ => new BusinessActivity(this));
                     }
                 });
-                if (rejectByCustomFilter)
-                {
-                    // Intentionally cover the experimental callback; work-item name filters are not equivalent.
-#pragma warning disable CS0618
-                    Mock<IOrchestrationFilter> filter = new();
-                    filter.Setup(value => value.IsOrchestrationValidAsync(It.IsAny<OrchestrationFilterParameters>(), It.IsAny<CancellationToken>()))
-                        .ReturnsAsync(false);
-                    builder.UseOrchestrationFilter(filter.Object);
-#pragma warning restore CS0618
-                }
             });
             if (withAnotherWorker)
             {

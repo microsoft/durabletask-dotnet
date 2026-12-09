@@ -1,0 +1,1 @@
+- v2.0.0-preview.1: Target `net10.0`, remove `DurableTask.Core` usage, throw native `OrchestrationAlreadyExistsException`, and return native `Microsoft.DurableTask.History.HistoryEvent` records from `GetOrchestrationHistoryAsync`.

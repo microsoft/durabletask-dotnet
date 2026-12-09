@@ -25,7 +25,6 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
     readonly IServiceProvider services;
     readonly ILoggerFactory loggerFactory;
     readonly ILogger logger;
-    readonly IOrchestrationFilter? orchestrationFilter;
     readonly DurableTaskWorkerWorkItemFilters? workItemFilters;
 
     /// <summary>
@@ -37,7 +36,6 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
     /// <param name="workerOptions">The generic worker options.</param>
     /// <param name="services">The service provider.</param>
     /// <param name="loggerFactory">The logger.</param>
-    /// <param name="orchestrationFilter">The optional <see cref="IOrchestrationFilter"/> used to filter orchestration execution.</param>
     /// <param name="exceptionPropertiesProvider">The custom exception properties provider that help build failure details.</param>
     /// <param name="workItemFiltersMonitor">The optional <see cref="IOptionsMonitor{DurableTaskWorkerWorkItemFilters}"/> used to filter work items in the backend.</param>
     public GrpcDurableTaskWorker(
@@ -47,7 +45,6 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
         IOptionsMonitor<DurableTaskWorkerOptions> workerOptions,
         IServiceProvider services,
         ILoggerFactory loggerFactory,
-        IOrchestrationFilter? orchestrationFilter = null,
         IExceptionPropertiesProvider? exceptionPropertiesProvider = null,
         IOptionsMonitor<DurableTaskWorkerWorkItemFilters>? workItemFiltersMonitor = null)
         : base(name, factory)
@@ -66,8 +63,7 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
         this.workerOptions = Check.NotNull(workerOptions).Get(name);
         this.services = Check.NotNull(services);
         this.loggerFactory = Check.NotNull(loggerFactory);
-        this.logger = CreateLogger(loggerFactory, this.workerOptions);
-        this.orchestrationFilter = orchestrationFilter;
+        this.logger = loggerFactory.CreateLogger("Microsoft.DurableTask.Worker.Grpc");
         this.ExceptionPropertiesProvider = exceptionPropertiesProvider;
         this.workItemFilters = workItemFiltersMonitor?.Get(name);
     }
@@ -96,7 +92,6 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
                 Processor processor = new(
                     this,
                     new TaskHubSidecarServiceClient(callInvoker),
-                    this.orchestrationFilter,
                     this.ExceptionPropertiesProvider);
                 ProcessorExitReason reason = await processor.ExecuteAsync(stoppingToken);
 
@@ -368,19 +363,4 @@ sealed partial class GrpcDurableTaskWorker : DurableTaskWorker
 
     static CallInvoker ApplyInterceptors(Interceptor[] interceptors, CallInvoker invoker)
         => interceptors.Length == 0 ? invoker : invoker.Intercept(interceptors);
-
-    static ILogger CreateLogger(ILoggerFactory loggerFactory, DurableTaskWorkerOptions options)
-    {
-        // Use the new, more specific category name for gRPC worker logs
-        ILogger primaryLogger = loggerFactory.CreateLogger("Microsoft.DurableTask.Worker.Grpc");
-
-        // If legacy categories are enabled, also emit logs to the old broad category
-        if (options.Logging.UseLegacyCategories)
-        {
-            ILogger legacyLogger = loggerFactory.CreateLogger("Microsoft.DurableTask");
-            return new DualCategoryLogger(primaryLogger, legacyLogger);
-        }
-
-        return primaryLogger;
-    }
 }

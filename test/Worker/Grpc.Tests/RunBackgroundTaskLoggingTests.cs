@@ -160,69 +160,6 @@ public class RunBackgroundTaskLoggingTests
     }
 
     [Fact]
-    public async Task Logs_Abandoning_And_Abandoned_For_Entity_V1()
-    {
-        await using var fixture = await TestFixture.CreateAsync();
-
-        string instanceId = "entity@key";
-        string completionToken = Guid.NewGuid().ToString("N");
-
-        var tcs = new TaskCompletionSource<bool>();
-        fixture.ClientMock
-            .Setup(c => c.AbandonTaskEntityWorkItemAsync(
-                It.IsAny<P.AbandonEntityTaskRequest>(),
-                It.IsAny<Metadata>(),
-                It.IsAny<DateTime?>(),
-                It.IsAny<CancellationToken>()))
-            .Returns((P.AbandonEntityTaskRequest r, Metadata h, DateTime? d, CancellationToken ct) =>
-                CompletedAsyncUnaryCall(new P.AbandonEntityTaskResponse(), () => tcs.TrySetResult(true)));
-
-        P.WorkItem workItem = new()
-        {
-            EntityRequest = new P.EntityBatchRequest { InstanceId = instanceId },
-            CompletionToken = completionToken,
-        };
-
-        fixture.InvokeRunBackgroundTask(workItem, () => Task.FromException(new Exception("boom")));
-
-        await WaitAsync(tcs.Task);
-
-        await AssertEventually(() => fixture.GetLogs().Any(l => l.Message.Contains("Abandoning entity work item") && l.Message.Contains(instanceId)));
-        await AssertEventually(() => fixture.GetLogs().Any(l => l.Message.Contains("Abandoned entity work item") && l.Message.Contains(instanceId)));
-    }
-
-    [Fact]
-    public async Task Logs_Abandoning_And_NoAbandoned_When_EntityV1_Abandon_Fails()
-    {
-        await using var fixture = await TestFixture.CreateAsync();
-
-        string instanceId = "entity@key";
-        string completionToken = Guid.NewGuid().ToString("N");
-
-        fixture.ClientMock
-            .Setup(c => c.AbandonTaskEntityWorkItemAsync(
-                It.IsAny<P.AbandonEntityTaskRequest>(),
-                It.IsAny<Metadata>(),
-                It.IsAny<DateTime?>(),
-                It.IsAny<CancellationToken>()))
-            .Returns(() => FaultedAsyncUnaryCall<P.AbandonEntityTaskResponse>(new Exception("abandon failure")));
-
-        P.WorkItem workItem = new()
-        {
-            EntityRequest = new P.EntityBatchRequest { InstanceId = instanceId },
-            CompletionToken = completionToken,
-        };
-
-        fixture.InvokeRunBackgroundTask(workItem, () => Task.FromException(new Exception("boom")));
-
-        await Task.Delay(200);
-
-        await AssertEventually(() => fixture.GetLogs().Any(l => l.Message.Contains("Abandoning entity work item") && l.Message.Contains(instanceId)));
-        Assert.DoesNotContain(fixture.GetLogs(), l => l.Message.Contains("Abandoned entity work item") && l.Message.Contains(instanceId));
-        await AssertEventually(() => fixture.GetLogs().Any(l => l.Message.Contains("Unexpected error") && l.Message.Contains(instanceId)));
-    }
-
-    [Fact]
     public async Task Logs_Abandoning_And_Abandoned_For_Entity_V2()
     {
         await using var fixture = await TestFixture.CreateAsync();
@@ -609,7 +546,6 @@ public class RunBackgroundTaskLoggingTests
                 workerOptions: workerOptions,
                 services: services,
                 loggerFactory: loggerFactory,
-                orchestrationFilter: null,
                 exceptionPropertiesProvider: null);
 
             // Client mock
@@ -622,7 +558,7 @@ public class RunBackgroundTaskLoggingTests
                 processorType,
                 BindingFlags.Public | BindingFlags.Instance,
                 binder: null,
-                args: new object?[] { worker, clientMock.Object, null, null },
+                args: new object?[] { worker, clientMock.Object, null },
                 culture: null)!;
 
             MethodInfo runBackgroundTask = processorType.GetMethod("RunBackgroundTask", BindingFlags.Instance | BindingFlags.NonPublic)!;

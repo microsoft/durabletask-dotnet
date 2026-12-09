@@ -1,0 +1,1 @@
+- v2.0.0-preview.1: Target `net10.0` only and drop the legacy `Grpc.Core` dependency in favor of `Grpc.Net.Client`.

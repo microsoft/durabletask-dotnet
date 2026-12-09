@@ -238,50 +238,6 @@ public class UseExternalizedPayloadsTests
         store.Verify(value => value.UploadAsync(Payload, cancellation.Token), Times.Once);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void UseExternalizedPayloads_Client_PreservesEntitySupport(bool enabled)
-    {
-        // Arrange
-        ServiceCollection services = new();
-        services.Configure<DurableTaskClientOptions>(options => options.EnableEntitySupport = enabled);
-        Mock<IDurableTaskClientBuilder> builder = new();
-        builder.Setup(b => b.Services).Returns(services);
-        builder.Setup(b => b.Name).Returns(string.Empty);
-
-        // Act
-        builder.Object.UseExternalizedPayloads(options => { });
-        using ServiceProvider provider = services.BuildServiceProvider();
-        DurableTaskClientOptions options =
-            provider.GetRequiredService<IOptionsMonitor<DurableTaskClientOptions>>().Get(string.Empty);
-
-        // Assert
-        options.EnableEntitySupport.Should().Be(enabled);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void UseExternalizedPayloads_Worker_PreservesEntitySupport(bool enabled)
-    {
-        // Arrange
-        ServiceCollection services = new();
-        services.Configure<DurableTaskWorkerOptions>(options => options.EnableEntitySupport = enabled);
-        Mock<IDurableTaskWorkerBuilder> builder = new();
-        builder.Setup(b => b.Services).Returns(services);
-        builder.Setup(b => b.Name).Returns(string.Empty);
-
-        // Act
-        builder.Object.UseExternalizedPayloads(options => { });
-        using ServiceProvider provider = services.BuildServiceProvider();
-        DurableTaskWorkerOptions options =
-            provider.GetRequiredService<IOptionsMonitor<DurableTaskWorkerOptions>>().Get(string.Empty);
-
-        // Assert
-        options.EnableEntitySupport.Should().Be(enabled);
-    }
-
     [Fact]
     public void UseExternalizedPayloads_WorkerOnly_PurgeActivitiesAreConstructible()
     {
@@ -332,8 +288,6 @@ public class UseExternalizedPayloadsTests
         // materialize under the builder name, and the store resolves from the built provider.
         provider.GetRequiredService<IOptionsMonitor<LargePayloadStorageOptions>>().Get(name)
             .ConnectionString.Should().Be("UseDevelopmentStorage=true");
-        provider.GetRequiredService<IOptionsMonitor<DurableTaskClientOptions>>().Get(name)
-            .EnableEntitySupport.Should().BeFalse();
         provider.GetRequiredService<IOptionsMonitor<GrpcDurableTaskClientOptions>>().Get(name)
             .CallInvoker.Should().NotBeNull();
         provider.GetRequiredService<PayloadStore>().Should().BeOfType<BlobPayloadStore>();
@@ -364,8 +318,6 @@ public class UseExternalizedPayloadsTests
         // construct through that worker's registered activity factories.
         provider.GetRequiredService<IOptionsMonitor<LargePayloadStorageOptions>>().Get(name)
             .ConnectionString.Should().Be("UseDevelopmentStorage=true");
-        provider.GetRequiredService<IOptionsMonitor<DurableTaskWorkerOptions>>().Get(name)
-            .EnableEntitySupport.Should().BeFalse();
         provider.GetRequiredService<PayloadStore>().Should().BeOfType<BlobPayloadStore>();
 
         Action constructGet = () =>

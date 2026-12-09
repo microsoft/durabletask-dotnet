@@ -120,21 +120,17 @@ public class TaskOptionsTests
     public void ValidDedupeStatuses_ContainsExpectedStatuses()
     {
         // Act
-#pragma warning disable CS0618 // Type or member is obsolete - Canceled is intentionally included for compatibility
         IReadOnlyList<OrchestrationRuntimeStatus> validStatuses = StartOrchestrationOptionsExtensions.ValidDedupeStatuses;
 
         // Assert
         validStatuses.Should().NotBeNull();
-        validStatuses.Should().HaveCount(7);
+        validStatuses.Should().HaveCount(6);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Completed);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Failed);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Terminated);
-        validStatuses.Should().Contain(OrchestrationRuntimeStatus.Canceled);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Pending);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Running);
         validStatuses.Should().Contain(OrchestrationRuntimeStatus.Suspended);
-
-#pragma warning restore CS0618
     }
 
     [Fact]
@@ -286,30 +282,12 @@ public class TaskOptionsTests
     }
 
     [Fact]
-    public void SubOrchestrationOptions_VersionPropertyDeclaredOnDerived_PreservesBinaryCompat()
+    public void SubOrchestrationOptions_VersionGetterAndSetter_InheritFromTaskOptions()
     {
-        // Pins that SubOrchestrationOptions.Version is declared (with `new`) on the derived
-        // record so the IL symbol `SubOrchestrationOptions.get_Version()` continues to resolve
-        // for assemblies compiled against earlier SDK versions that declared Version directly on
-        // SubOrchestrationOptions.
-        PropertyInfo? versionProp = typeof(SubOrchestrationOptions).GetProperty(
-            nameof(SubOrchestrationOptions.Version),
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly);
-
-        versionProp.Should().NotBeNull(
-            "SubOrchestrationOptions.Version must remain declared on the derived type for binary compatibility " +
-            "with assemblies compiled against earlier SDK versions.");
-        versionProp!.DeclaringType.Should().Be(typeof(SubOrchestrationOptions));
-        versionProp.PropertyType.Should().Be(typeof(TaskVersion?));
-    }
-
-    [Fact]
-    public void SubOrchestrationOptions_VersionGetterAndSetter_ForwardToBaseTaskOptions()
-    {
-        // Setting through SubOrchestrationOptions.Version must round-trip through TaskOptions.Version
-        // (forwarding accessors). Both must observe the same value with no duplicate backing store.
+        // Arrange
         SubOrchestrationOptions sub = new() { Version = new TaskVersion("v1") };
 
+        // Act & Assert
         sub.Version.Should().Be(new TaskVersion("v1"));
         ((TaskOptions)sub).Version.Should().Be(new TaskVersion("v1"));
     }

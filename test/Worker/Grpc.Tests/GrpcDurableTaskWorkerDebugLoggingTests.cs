@@ -34,7 +34,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
     {
         // Arrange
         TestLogProvider logProvider = new(new NullOutput());
-        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        DurableTaskWorkerOptions workerOptions = new() { };
         GrpcDurableTaskWorker worker = CreateWorker(
             new GrpcDurableTaskWorkerOptions(), workerOptions, new MinLevelLoggerFactory(logProvider, LogLevel.Information));
 
@@ -59,7 +59,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
     {
         // Arrange
         TestLogProvider logProvider = new(new NullOutput());
-        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        DurableTaskWorkerOptions workerOptions = new() { };
         GrpcDurableTaskWorker worker = CreateWorker(
             new GrpcDurableTaskWorkerOptions(), workerOptions, new MinLevelLoggerFactory(logProvider, LogLevel.Debug));
 
@@ -93,7 +93,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
     {
         // Arrange
         TestLogProvider logProvider = new(new NullOutput());
-        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        DurableTaskWorkerOptions workerOptions = new() { };
         GrpcDurableTaskWorker worker = CreateWorker(
             new GrpcDurableTaskWorkerOptions(), workerOptions, new MinLevelLoggerFactory(logProvider, LogLevel.Information));
 
@@ -117,7 +117,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
     {
         // Arrange
         TestLogProvider logProvider = new(new NullOutput());
-        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        DurableTaskWorkerOptions workerOptions = new() { };
         GrpcDurableTaskWorker worker = CreateWorker(
             new GrpcDurableTaskWorkerOptions(), workerOptions, new MinLevelLoggerFactory(logProvider, LogLevel.Debug));
 
@@ -201,9 +201,10 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
         factoryMock
             .Setup(factory => factory.TryCreateActivity(
                 It.Is<TaskName>(name => name.Name == "MyActivity"),
+                It.IsAny<TaskVersion>(),
                 It.IsAny<IServiceProvider>(),
                 out It.Ref<ITaskActivity?>.IsAny))
-            .Returns((TaskName name, IServiceProvider serviceProvider, out ITaskActivity? activity) =>
+            .Returns((TaskName name, TaskVersion version, IServiceProvider serviceProvider, out ITaskActivity? activity) =>
             {
                 activity = new TestActivity();
                 return true;
@@ -212,6 +213,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
         factoryMock
             .Setup(factory => factory.TryCreateOrchestrator(
                 It.IsAny<TaskName>(),
+                It.IsAny<TaskVersion>(),
                 It.IsAny<IServiceProvider>(),
                 out It.Ref<ITaskOrchestrator?>.IsAny))
             .Returns(false);
@@ -223,7 +225,6 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
             workerOptions: new OptionsMonitorStub<DurableTaskWorkerOptions>(workerOptions),
             services: new ServiceCollection().BuildServiceProvider(),
             loggerFactory: loggerFactory,
-            orchestrationFilter: null,
             exceptionPropertiesProvider: null,
             workItemFiltersMonitor: null);
     }
@@ -282,7 +283,7 @@ public class GrpcDurableTaskWorkerDebugLoggingTests
             processorType,
             BindingFlags.Public | BindingFlags.Instance,
             binder: null,
-            args: new object?[] { worker, client, null, null },
+            args: new object?[] { worker, client, null },
             culture: null)!;
     }
 

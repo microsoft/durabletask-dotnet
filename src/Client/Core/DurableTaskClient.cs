@@ -2,9 +2,8 @@
 // Licensed under the MIT License.
 
 using System.ComponentModel;
-using DurableTask.Core.Exceptions;
-using DurableTask.Core.History;
 using Microsoft.DurableTask.Client.Entities;
+using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Internal;
 
 namespace Microsoft.DurableTask.Client;
@@ -320,28 +319,7 @@ public abstract class DurableTaskClient : IOrchestrationSubmitter, IAsyncDisposa
     /// memory costs associated with fetching the instance metadata.
     /// </remarks>
     /// <inheritdoc cref="WaitForInstanceStartAsync(string, bool, CancellationToken)"/>
-    public virtual Task<OrchestrationMetadata?> GetInstanceAsync(
-        string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default)
-        => this.GetInstancesAsync(instanceId, getInputsAndOutputs, cancellation);
-
-    /// <inheritdoc cref="GetInstancesAsync(string, bool, CancellationToken)"/>
-    [EditorBrowsable(EditorBrowsableState.Never)] // use GetInstanceAsync
-    public virtual Task<OrchestrationMetadata?> GetInstancesAsync(
-        string instanceId, CancellationToken cancellation)
-        => this.GetInstancesAsync(instanceId, false, cancellation);
-
-    /// <summary>
-    /// Fetches orchestration instance metadata from the configured durable store.
-    /// </summary>
-    /// <remarks>
-    /// You can use the <paramref name="getInputsAndOutputs"/> parameter to determine whether to fetch input and
-    /// output data for the target orchestration instance. If your code doesn't require access to this data, it's
-    /// recommended that you set this parameter to <c>false</c> to minimize the network bandwidth, serialization, and
-    /// memory costs associated with fetching the instance metadata.
-    /// </remarks>
-    /// <inheritdoc cref="WaitForInstanceStartAsync(string, bool, CancellationToken)"/>
-    [EditorBrowsable(EditorBrowsableState.Never)] // use GetInstanceAsync
-    public abstract Task<OrchestrationMetadata?> GetInstancesAsync(
+    public abstract Task<OrchestrationMetadata?> GetInstanceAsync(
         string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default);
 
     /// <summary>
@@ -499,7 +477,7 @@ public abstract class DurableTaskClient : IOrchestrationSubmitter, IAsyncDisposa
     /// </summary>
     /// <param name="instanceId">The instance ID of the orchestration.</param>
     /// <param name="cancellation">The cancellation token.</param>
-    /// <returns>The list of <see cref="HistoryEvent"/> objects representing the orchestration's history.</returns>
+    /// <returns>The read-only list of <see cref="HistoryEvent"/> objects representing the orchestration's history.</returns>
     /// <exception cref="NotSupportedException">Thrown if this implementation of <see cref="DurableTaskClient"/> does not
     /// support retrieving orchestration history.</exception>
     /// <exception cref="ArgumentNullException">Thrown if <paramref name="instanceId"/> is null.</exception>
@@ -507,7 +485,7 @@ public abstract class DurableTaskClient : IOrchestrationSubmitter, IAsyncDisposa
     /// or if <paramref name="instanceId"/> is the instance ID of an entity.</exception>
     /// <exception cref="OperationCanceledException">Thrown if the operation is canceled via the <paramref name="cancellation"/> token.</exception>
     /// <exception cref="InvalidOperationException">Thrown if an internal error occurs when attempting to retrieve the orchestration history.</exception>
-    public virtual Task<IList<HistoryEvent>> GetOrchestrationHistoryAsync(
+    public virtual Task<IReadOnlyList<HistoryEvent>> GetOrchestrationHistoryAsync(
         string instanceId,
         CancellationToken cancellation = default)
         => throw new NotSupportedException($"{this.GetType()} does not support retrieving orchestration history.");

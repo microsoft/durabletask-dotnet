@@ -46,7 +46,7 @@ public sealed class AzureBlobPayloadsSideCarInterceptor(PayloadStore payloadStor
             P.OrchestratorAction[] unlocks = response.Actions.Where(action =>
                 action.SendEntityMessage?.EntityUnlockSent is not null
                 || (action.SendEvent is { Name: "release", Instance: { } instance }
-                    && global::DurableTask.Core.Common.Entities.IsEntityInstance(instance.InstanceId))).ToArray();
+                    && Entities.EntityInstanceId.IsEntityInstance(instance.InstanceId))).ToArray();
             response.Actions.Clear();
             response.Actions.AddRange(unlocks);
             response.CustomStatus = null;

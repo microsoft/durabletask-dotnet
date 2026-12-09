@@ -4,11 +4,10 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text;
-using DurableTask.Core.Exceptions;
-using DurableTask.Core.History;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core.Interceptors;
 using Microsoft.DurableTask.Client.Entities;
+using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Tracing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -28,7 +27,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     readonly TaskHubSidecarServiceClient sidecarClient;
     readonly LP.LargePayloadPurge.LargePayloadPurgeClient largePayloadPurgeClient;
     readonly GrpcDurableTaskClientOptions options;
-    readonly DurableEntityClient? entityClient;
+    readonly DurableEntityClient entityClient;
     AsyncDisposable asyncDisposable;
 
     /// <summary>
@@ -65,15 +64,11 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         // its own, so an app that never touches auto-purge pays only the allocation.
         this.largePayloadPurgeClient = new LP.LargePayloadPurge.LargePayloadPurgeClient(callInvoker);
 
-        if (this.options.EnableEntitySupport)
-        {
-            this.entityClient = new GrpcDurableEntityClient(this.Name, this.DataConverter, this.sidecarClient, logger);
-        }
+        this.entityClient = new GrpcDurableEntityClient(this.Name, this.DataConverter, this.sidecarClient, logger);
     }
 
     /// <inheritdoc/>
-    public override DurableEntityClient Entities => this.entityClient
-        ?? throw new NotSupportedException($"Durable entities are disabled because {nameof(DurableTaskClientOptions)}.{nameof(DurableTaskClientOptions.EnableEntitySupport)}=false");
+    public override DurableEntityClient Entities => this.entityClient;
 
     DataConverter DataConverter => this.options.DataConverter;
 
@@ -91,7 +86,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         StartOrchestrationOptions? options = null,
         CancellationToken cancellation = default)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, options?.InstanceId);
+        Check.NotEntity(options?.InstanceId);
 
         // We're explicitly OK with an empty version from the options as that had to be explicitly set. It should take precedence over the default.
         string? version = null;
@@ -186,7 +181,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         Check.NotNullOrEmpty(instanceId);
         Check.NotNullOrEmpty(eventName);
 
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.RaiseEventRequest request = new()
         {
@@ -208,7 +203,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         bool recursive = options?.Recursive ?? false;
 
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         this.logger.TerminatingInstance(instanceId);
 
@@ -228,7 +223,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         string instanceId, string? reason = null, CancellationToken cancellation = default)
     {
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.SuspendRequest request = new()
         {
@@ -252,7 +247,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         string instanceId, string? reason = null, CancellationToken cancellation = default)
     {
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.ResumeRequest request = new()
         {
@@ -272,10 +267,10 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     }
 
     /// <inheritdoc/>
-    public override async Task<OrchestrationMetadata?> GetInstancesAsync(
+    public override async Task<OrchestrationMetadata?> GetInstanceAsync(
         string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         if (string.IsNullOrEmpty(instanceId))
         {
@@ -302,7 +297,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     /// <inheritdoc/>
     public override AsyncPageable<OrchestrationMetadata> GetAllInstancesAsync(OrchestrationQuery? filter = null)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, filter?.InstanceIdPrefix);
+        Check.NotEntity(filter?.InstanceIdPrefix);
 
         return Pageable.Create(async (continuation, pageSize, cancellation) =>
         {
@@ -344,7 +339,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
             catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled)
             {
                 throw new OperationCanceledException(
-                    $"The {nameof(this.GetInstancesAsync)} operation was canceled.", e, cancellation);
+                    $"The {nameof(this.GetInstanceAsync)} operation was canceled.", e, cancellation);
             }
         });
     }
@@ -353,7 +348,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     public override async Task<OrchestrationMetadata> WaitForInstanceStartAsync(
         string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         this.logger.WaitingForInstanceStart(instanceId, getInputsAndOutputs);
 
@@ -385,8 +380,6 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         string? lastInstanceKey = null,
         CancellationToken cancellation = default)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, null);
-
         P.ListInstanceIdsRequest request = new()
         {
             PageSize = pageSize,
@@ -427,7 +420,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     public override async Task<OrchestrationMetadata> WaitForInstanceCompletionAsync(
         string instanceId, bool getInputsAndOutputs = false, CancellationToken cancellation = default)
     {
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         this.logger.WaitingForInstanceCompletion(instanceId, getInputsAndOutputs);
 
@@ -472,7 +465,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         {
             InstanceId = instanceId,
             Recursive = recursive,
-            IsOrchestration = !this.options.EnableEntitySupport || instanceId[0] != '@',
+            IsOrchestration = !Microsoft.DurableTask.Entities.EntityInstanceId.IsEntityInstance(instanceId),
         };
         return this.PurgeInstancesCoreAsync(request, cancellation);
     }
@@ -524,7 +517,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         CancellationToken cancellation = default)
     {
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.RestartInstanceRequest request = new P.RestartInstanceRequest
         {
@@ -560,7 +553,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         CancellationToken cancellation = default)
     {
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.RewindInstanceRequest request = new P.RewindInstanceRequest
         {
@@ -591,12 +584,12 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
     }
 
     /// <inheritdoc/>
-    public override async Task<IList<HistoryEvent>> GetOrchestrationHistoryAsync(
+    public override async Task<IReadOnlyList<HistoryEvent>> GetOrchestrationHistoryAsync(
         string instanceId,
         CancellationToken cancellation = default)
     {
         Check.NotNullOrEmpty(instanceId);
-        Check.NotEntity(this.options.EnableEntitySupport, instanceId);
+        Check.NotEntity(instanceId);
 
         P.StreamInstanceHistoryRequest streamRequest = new()
         {
@@ -609,11 +602,10 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
             using AsyncServerStreamingCall<P.HistoryChunk> streamResponse =
                 this.sidecarClient.StreamInstanceHistory(streamRequest, cancellationToken: cancellation);
 
-            Microsoft.DurableTask.ProtoUtils.EntityConversionState conversionState = new(insertMissingEntityUnlocks: false);
             List<HistoryEvent> pastEvents = [];
             while (await streamResponse.ResponseStream.MoveNext(cancellation))
             {
-                pastEvents.AddRange(streamResponse.ResponseStream.Current.Events.Select(conversionState.ConvertFromProto));
+                pastEvents.AddRange(streamResponse.ResponseStream.Current.Events.Select(Microsoft.DurableTask.ProtoUtils.ConvertHistoryEvent));
             }
 
             return pastEvents;
@@ -794,7 +786,7 @@ public sealed class GrpcDurableTaskClient : DurableTaskClient, Internal.ILargePa
         {
             CreatedAt = state.CreatedTimestamp.ToDateTimeOffset(),
             LastUpdatedAt = state.LastUpdatedTimestamp.ToDateTimeOffset(),
-            RuntimeStatus = (OrchestrationRuntimeStatus)state.OrchestrationStatus,
+            RuntimeStatus = state.OrchestrationStatus.ToRuntimeStatus(),
             SerializedInput = state.Input,
             SerializedOutput = state.Output,
             SerializedCustomStatus = state.CustomStatus,

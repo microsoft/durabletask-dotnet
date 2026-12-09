@@ -93,12 +93,6 @@ public static class DurableTaskSchedulerWorkerExtensions
             .Configure(additionalConfig ?? (_ => { }))
             .ValidateDataAnnotations();
 
-        builder.Services.AddOptions<DurableTaskWorkerOptions>(builder.Name)
-           .Configure(options =>
-           {
-               options.EnableEntitySupport = true;
-           });
-
         builder.Services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IConfigureOptions<GrpcDurableTaskWorkerOptions>, ConfigureGrpcChannel>());
         builder.UseGrpc(options => options.ConfigureForAzureManaged());

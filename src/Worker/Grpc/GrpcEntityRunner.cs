@@ -1,13 +1,14 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using DurableTask.Core.Entities;
-using DurableTask.Core.Entities.OperationFormat;
 using Google.Protobuf;
 using Microsoft.DurableTask.Entities;
-using Microsoft.DurableTask.Worker.Shims;
+using Microsoft.DurableTask.Worker.Entities;
+using Microsoft.DurableTask.Worker.Execution;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using P = Microsoft.DurableTask.Protobuf;
 
 namespace Microsoft.DurableTask.Worker.Grpc;
@@ -15,16 +16,6 @@ namespace Microsoft.DurableTask.Worker.Grpc;
 /// <summary>
 /// Helper class for invoking entities directly, without building a worker instance.
 /// </summary>
-/// <remarks>
-/// <para>
-/// This static class can be used to execute entity logic directly. In order to use it for this purpose, the caller must
-/// provider entity state as a serialized protobuf bytes.
-/// </para>
-/// <para>
-/// The Azure Functions .NET worker extension is the primary intended user of this class, where entity state is provided
-/// by trigger bindings.
-/// </para>
-/// </remarks>
 public static class GrpcEntityRunner
 {
     /// <summary>
@@ -44,16 +35,10 @@ public static class GrpcEntityRunner
     /// Returns a serialized result of the entity batch that should be used as the return value of the entity function
     /// trigger.
     /// </returns>
-    /// <exception cref="ArgumentNullException">
-    /// Thrown if <paramref name="encodedEntityRequest"/> or <paramref name="implementation"/> is <c>null</c>.
-    /// </exception>
-    /// <exception cref="ArgumentException">
-    /// Thrown if <paramref name="encodedEntityRequest"/> contains invalid data.
-    /// </exception>
-    public static async Task<string> LoadAndRunAsync(
+    public static Task<string> LoadAndRunAsync(
         string encodedEntityRequest, ITaskEntity implementation, IServiceProvider? services = null)
     {
-        return await LoadAndRunAsync(encodedEntityRequest, implementation, extendedSessionsCache: null, services: services);
+        return LoadAndRunAsync(encodedEntityRequest, implementation, extendedSessionsCache: null, services: services);
     }
 
     /// <summary>
@@ -76,12 +61,6 @@ public static class GrpcEntityRunner
     /// Returns a serialized result of the entity batch that should be used as the return value of the entity function
     /// trigger.
     /// </returns>
-    /// <exception cref="ArgumentNullException">
-    /// Thrown if <paramref name="encodedEntityRequest"/> or <paramref name="implementation"/> is <c>null</c>.
-    /// </exception>
-    /// <exception cref="ArgumentException">
-    /// Thrown if <paramref name="encodedEntityRequest"/> contains invalid data.
-    /// </exception>
     public static async Task<string> LoadAndRunAsync(
         string encodedEntityRequest, ITaskEntity implementation, ExtendedSessionsCache? extendedSessionsCache, IServiceProvider? services = null)
     {
@@ -91,12 +70,10 @@ public static class GrpcEntityRunner
         P.EntityBatchRequest request = P.EntityBatchRequest.Parser.Base64Decode<P.EntityBatchRequest>(
             encodedEntityRequest);
         Dictionary<string, object?> properties = request.Properties.ToDictionary(
-                pair => pair.Key,
-                pair => ProtoUtils.ConvertValueToObject(pair.Value));
+            pair => pair.Key,
+            pair => ProtoUtils.ConvertValueToObject(pair.Value));
 
-        EntityBatchRequest batch = request.ToEntityBatchRequest();
-        EntityId id = EntityId.FromString(batch.InstanceId!);
-        TaskName entityName = new(id.Name);
+        EntityBatchRequest batch = request.ToNativeEntityBatchRequest();
 
         bool addToExtendedSessions = false;
         bool stateCached = false;
@@ -108,34 +85,35 @@ public static class GrpcEntityRunner
             out bool entityStateIncluded,
             out MemoryCache? extendedSessions);
 
-        if (isExtendedSession && extendedSessions != null)
+        if (isExtendedSession && extendedSessions is not null)
         {
             addToExtendedSessions = true;
 
-            // If an entity state was provided, even if we already have one stored, we always want to use the provided state.
             if (!entityStateIncluded && extendedSessions.TryGetValue(request.InstanceId, out string? entityState))
             {
-                batch.EntityState = entityState;
+                batch = batch with { EntityState = entityState };
                 stateCached = true;
             }
         }
 
         if (!stateCached && !entityStateIncluded)
         {
-            // No state was provided, and we do not have one cached, so we cannot execute the batch request.
             return Convert.ToBase64String(new P.EntityBatchResult { RequiresState = true }.ToByteArray());
         }
 
-        DurableTaskShimFactory factory = services is null
-            ? DurableTaskShimFactory.Default
-            : ActivatorUtilities.GetServiceOrCreateInstance<DurableTaskShimFactory>(services);
+        DurableTaskWorkerOptions? workerOptions = services?.GetService<IOptions<DurableTaskWorkerOptions>>()?.Value
+            ?? services?.GetService<DurableTaskWorkerOptions>();
+        ILoggerFactory? loggerFactory = services?.GetService<ILoggerFactory>();
+        IExceptionPropertiesProvider? exceptionPropertiesProvider = services?.GetService<IExceptionPropertiesProvider>();
 
-        TaskEntity entity = factory.CreateEntity(entityName, implementation, id);
-        EntityBatchResult result = await entity.ExecuteOperationBatchAsync(batch);
+        TaskEntityExecutor executor = new(
+            workerOptions?.DataConverter,
+            loggerFactory,
+            exceptionPropertiesProvider);
+        EntityBatchResult result = await executor.ExecuteBatchAsync(batch, implementation);
 
         if (addToExtendedSessions)
         {
-            // addToExtendedSessions can only be set to true if extendedSessions is not null
             extendedSessions!.Set(
                 request.InstanceId,
                 result.EntityState,
@@ -146,7 +124,7 @@ public static class GrpcEntityRunner
             extendedSessions?.Remove(request.InstanceId);
         }
 
-        P.EntityBatchResult response = result.ToEntityBatchResult();
+        P.EntityBatchResult response = result.ToProtobuf();
         byte[] responseBytes = response.ToByteArray();
         return Convert.ToBase64String(responseBytes);
     }

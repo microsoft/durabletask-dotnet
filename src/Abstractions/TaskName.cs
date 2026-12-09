@@ -16,38 +16,16 @@ public readonly struct TaskName : IEquatable<TaskName>
     /// <param name="name">The name of the task. Providing <c>null</c> will yield the default struct.</param>
     public TaskName(string name)
     {
-#pragma warning disable 0618
-        if (name is null)
-        {
-            // Force the default struct when null is passed in.
-            this.Name = null!;
-            this.Version = null!;
-        }
-        else
-        {
-            this.Name = name;
-            this.Version = string.Empty; // expose setting Version only when we actually consume it.
-        }
-#pragma warning restore 0618
+        this.Name = name!;
     }
 
     /// <summary>
-    /// Gets the name of the task without the version.
+    /// Gets the name of the task.
     /// </summary>
     /// <value>
-    /// The name of the activity task without the version.
+    /// The name of the task.
     /// </value>
     public string Name { get; }
-
-    /// <summary>
-    /// Gets the version of the task.
-    /// </summary>
-    /// <remarks>
-    /// Task versions is currently locked to <see cref="string.Empty" /> as it is not yet integrated into task
-    /// identification. This is being left here as we intend to support it soon.
-    /// </remarks>
-    [Obsolete("Refer to TaskVersion instead.")]
-    public string Version { get; }
 
     /// <summary>
     /// Implicitly converts a <see cref="TaskName"/> into a <see cref="string"/> of the <see cref="Name"/> property value.
@@ -122,18 +100,6 @@ public readonly struct TaskName : IEquatable<TaskName>
     /// <summary>
     /// Gets the string value of the current <see cref="TaskName"/> instance.
     /// </summary>
-    /// <returns>The name and optional version of the current <see cref="TaskName"/> instance.</returns>
-    public override string ToString()
-    {
-#pragma warning disable 0618
-        if (string.IsNullOrEmpty(this.Version))
-        {
-            return this.Name;
-        }
-        else
-        {
-            return this.Name + ":" + this.Version;
-        }
-#pragma warning restore 0618
-    }
+    /// <returns>The name of the current <see cref="TaskName"/> instance.</returns>
+    public override string ToString() => this.Name;
 }

@@ -5,20 +5,17 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
-using DurableTask.Core;
-using DurableTask.Core.Entities;
-using DurableTask.Core.Entities.OperationFormat;
-using DurableTask.Core.History;
 using Microsoft.DurableTask.Abstractions;
 using Microsoft.DurableTask.Entities;
+using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Tracing;
+using Microsoft.DurableTask.Worker.Entities;
+using Microsoft.DurableTask.Worker.Execution;
 using Microsoft.DurableTask.Worker.Grpc.Internal;
-using Microsoft.DurableTask.Worker.Shims;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using static Microsoft.DurableTask.Protobuf.TaskHubSidecarService;
 using ActivityStatusCode = System.Diagnostics.ActivityStatusCode;
-using DTCore = DurableTask.Core;
 using P = Microsoft.DurableTask.Protobuf;
 
 namespace Microsoft.DurableTask.Worker.Grpc;
@@ -38,23 +35,19 @@ sealed partial class GrpcDurableTaskWorker
 
         readonly GrpcDurableTaskWorker worker;
         readonly TaskHubSidecarServiceClient client;
-        readonly DurableTaskShimFactory shimFactory;
         readonly GrpcDurableTaskWorkerOptions.InternalOptions internalOptions;
-        readonly DTCore.IExceptionPropertiesProvider? exceptionPropertiesProvider;
-        [Obsolete("Experimental")]
-        readonly IOrchestrationFilter? orchestrationFilter;
+        readonly IExceptionPropertiesProvider? exceptionPropertiesProvider;
         int settlementReconnectAttempt;
 
-        public Processor(GrpcDurableTaskWorker worker, TaskHubSidecarServiceClient client, IOrchestrationFilter? orchestrationFilter = null, IExceptionPropertiesProvider? exceptionPropertiesProvider = null)
+        public Processor(
+            GrpcDurableTaskWorker worker,
+            TaskHubSidecarServiceClient client,
+            IExceptionPropertiesProvider? exceptionPropertiesProvider = null)
         {
             this.worker = worker;
             this.client = client;
-            this.shimFactory = new DurableTaskShimFactory(this.worker.grpcOptions, this.worker.loggerFactory);
             this.internalOptions = this.worker.grpcOptions.Internal;
-            this.orchestrationFilter = orchestrationFilter;
-            this.exceptionPropertiesProvider = exceptionPropertiesProvider is not null
-                ? new ExceptionPropertiesProviderAdapter(exceptionPropertiesProvider)
-                : null;
+            this.exceptionPropertiesProvider = exceptionPropertiesProvider;
         }
 
         ILogger Logger => this.worker.logger;
@@ -264,29 +257,26 @@ sealed partial class GrpcDurableTaskWorker
         static OrchestrationRuntimeState BuildRuntimeState(
             P.OrchestratorRequest orchestratorRequest,
             IReadOnlyList<P.HistoryEvent> pastEvents,
-            ProtoUtils.EntityConversionState? entityConversionState)
+            WorkerProtoUtils.EntityLockTracker? lockTracker)
         {
-            Func<P.HistoryEvent, HistoryEvent> converter = entityConversionState is null
-                ? ProtoUtils.ConvertHistoryEvent
-                : entityConversionState.ConvertFromProto;
-
             List<HistoryEvent> convertedPastEvents = new(pastEvents.Count);
             foreach (P.HistoryEvent protoEvent in pastEvents)
             {
-                convertedPastEvents.Add(converter(protoEvent));
+                HistoryEvent converted = ProtoUtils.ConvertHistoryEvent(protoEvent);
+                lockTracker?.ObserveHistoryEvent(converted);
+                convertedPastEvents.Add(converted);
             }
 
-            // Reconstruct the orchestration state in a way that correctly distinguishes new events from past events
-            var runtimeState = new OrchestrationRuntimeState(convertedPastEvents);
+            OrchestrationRuntimeState runtimeState = new(convertedPastEvents);
             foreach (P.HistoryEvent protoEvent in orchestratorRequest.NewEvents)
             {
-                // AddEvent() puts events into the NewEvents list.
-                runtimeState.AddEvent(converter(protoEvent));
+                HistoryEvent converted = ProtoUtils.ConvertHistoryEvent(protoEvent);
+                lockTracker?.ObserveHistoryEvent(converted);
+                runtimeState.AddEvent(converted);
             }
 
-            if (runtimeState.ExecutionStartedEvent == null)
+            if (runtimeState.ExecutionStartedEvent is null)
             {
-                // TODO: What's the right way to handle this? Callback to the sidecar with a retriable error request?
                 throw new InvalidOperationException("The provided orchestration history was incomplete");
             }
 
@@ -487,7 +477,6 @@ sealed partial class GrpcDurableTaskWorker
         static string GetInstanceId(P.WorkItem workItem) =>
             workItem.OrchestratorRequest?.InstanceId ??
             workItem.ActivityRequest?.OrchestrationInstance?.InstanceId ??
-            workItem.EntityRequest?.InstanceId ??
             workItem.EntityRequestV2?.InstanceId ??
             string.Empty;
 
@@ -522,17 +511,9 @@ sealed partial class GrpcDurableTaskWorker
                     recovery,
                     cancellation);
             }
-            else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.EntityRequest)
-            {
-                this.RunBackgroundTask(
-                    workItem,
-                    () => this.OnRunEntityBatchAsync(workItem.EntityRequest.ToEntityBatchRequest(), cancellation),
-                    recovery,
-                    cancellation);
-            }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.EntityRequestV2)
             {
-                workItem.EntityRequestV2.ToEntityBatchRequest(
+                workItem.EntityRequestV2.ToNativeEntityBatchRequest(
                     out EntityBatchRequest batchRequest,
                     out List<P.OperationInfo> operationInfos);
 
@@ -667,7 +648,7 @@ sealed partial class GrpcDurableTaskWorker
                     cancellation);
                 this.Logger.AbandonedActivityWorkItem(instanceId, activity.Name, activity.TaskId, token);
             }
-            else if (workItem.EntityRequest is not null || workItem.EntityRequestV2 is not null)
+            else if (workItem.EntityRequestV2 is not null)
             {
                 this.Logger.AbandoningEntityWorkItem(instanceId, token);
                 await this.ExecuteWithRetryAsync(
@@ -810,44 +791,31 @@ sealed partial class GrpcDurableTaskWorker
                 return null;
             }
 
-            OrchestratorExecutionResult? result = null;
+            OrchestrationExecutionResult? result = null;
             P.TaskFailureDetails? failureDetails = null;
             TaskName name = new("(unknown)");
 
-            ProtoUtils.EntityConversionState? entityConversionState =
-                this.internalOptions.ConvertOrchestrationEntityEvents
-                ? new(this.internalOptions.InsertEntityUnlocksOnCompletion)
+            WorkerProtoUtils.EntityLockTracker? lockTracker = this.internalOptions.InsertEntityUnlocksOnCompletion
+                ? new WorkerProtoUtils.EntityLockTracker(request.InstanceId)
                 : null;
 
             DurableTaskWorkerOptions.VersioningOptions? versioning = this.worker.workerOptions.Versioning;
             bool versionFailure = false;
-            bool filterPassed = true;
             try
             {
                 OrchestrationRuntimeState runtimeState = BuildRuntimeState(
                     request,
                     pastEvents,
-                    entityConversionState);
-
-                if (this.orchestrationFilter != null)
-                {
-                    filterPassed = await this.orchestrationFilter.IsOrchestrationValidAsync(
-                        new OrchestrationFilterParameters
-                        {
-                            Name = runtimeState.Name,
-                            Tags = runtimeState.Tags != null ? new Dictionary<string, string>(runtimeState.Tags) : null,
-                        },
-                        cancellationToken);
-                }
+                    lockTracker);
 
                 // If versioning has been explicitly set, we attempt to follow that pattern. If it is not set, we don't compare versions here.
-                if (filterPassed && !this.worker.versioningExemptOrchestrations.Contains(runtimeState.Name))
+                if (!this.worker.versioningExemptOrchestrations.Contains(runtimeState.Name))
                 {
                     failureDetails = EvaluateOrchestrationVersioning(versioning, runtimeState.Version, out versionFailure);
                 }
 
                 // Only continue with the work if the versioning check passed.
-                if (filterPassed && failureDetails == null)
+                if (failureDetails is null)
                 {
                     TaskVersion requestedVersion = string.IsNullOrWhiteSpace(runtimeState.Version)
                         ? default
@@ -861,33 +829,23 @@ sealed partial class GrpcDurableTaskWorker
                         runtimeState.NewEvents.Count);
 
                     await using AsyncServiceScope scope = this.worker.services.CreateAsyncScope();
-                    bool found = this.worker.Factory is IVersionedTaskFactory versionedFactory
-                        ? versionedFactory.TryCreateOrchestrator(
-                            name,
-                            requestedVersion,
-                            scope.ServiceProvider,
-                            out ITaskOrchestrator? orchestrator)
-                        : this.worker.Factory.TryCreateOrchestrator(
-                            name,
-                            scope.ServiceProvider,
-                            out orchestrator);
-                    if (found)
+                    bool found = this.worker.Factory.TryCreateOrchestrator(
+                        name,
+                        requestedVersion,
+                        scope.ServiceProvider,
+                        out ITaskOrchestrator? orchestrator);
+                    if (found && orchestrator is not null)
                     {
-                        // Both the factory invocation and the ExecuteAsync could involve user code and need to be handled
-                        // as part of try/catch.
-                        ParentOrchestrationInstance? parent = runtimeState.ParentInstance switch
-                        {
-                            ParentInstance p => new(new(p.Name), p.OrchestrationInstance.InstanceId),
-                            _ => null,
-                        };
+                        Dictionary<string, object?>? properties = request.Properties.Count > 0
+                            ? request.Properties.ToDictionary(pair => pair.Key, pair => ProtoUtils.ConvertValueToObject(pair.Value))
+                            : null;
 
-                        TaskOrchestration shim = this.shimFactory.CreateOrchestration(name, orchestrator, parent);
                         TaskOrchestrationExecutor executor = new(
                             runtimeState,
-                            shim,
-                            BehaviorOnContinueAsNew.Carryover,
-                            request.EntityParameters.ToCore(),
-                            ErrorPropagationMode.UseFailureDetails,
+                            orchestrator,
+                            this.worker.grpcOptions,
+                            this.worker.loggerFactory,
+                            properties,
                             this.exceptionPropertiesProvider);
                         result = executor.Execute();
                     }
@@ -907,31 +865,23 @@ sealed partial class GrpcDurableTaskWorker
             }
             catch (Exception unexpected)
             {
-                // This is not expected: Normally TaskOrchestrationExecutor handles exceptions in user code.
                 this.Logger.OrchestratorFailed(name, request.InstanceId, unexpected.ToString());
-                failureDetails = unexpected.ToTaskFailureDetails(this.exceptionPropertiesProvider);
-            }
-
-            if (!filterPassed)
-            {
-                this.Logger.AbandoningOrchestrationDueToOrchestrationFilter(request.InstanceId, completionToken);
-                await this.TryAbandonWorkItemAsync(workItem, recovery, cancellationToken);
-                return;
+                failureDetails = unexpected.ToProtobufFailureDetails(this.exceptionPropertiesProvider);
             }
 
             P.OrchestratorResponse response;
-            if (result != null)
+            if (result is not null)
             {
-                response = ProtoUtils.ConstructOrchestratorResponse(
+                response = WorkerProtoUtils.ConstructOrchestratorResponse(
                     request.InstanceId,
                     request.ExecutionId,
                     result.CustomStatus,
                     result.Actions,
                     completionToken,
-                    entityConversionState,
+                    lockTracker,
                     traceActivity);
             }
-            else if (versioning != null && failureDetails != null && versionFailure)
+            else if (versioning is not null && failureDetails is not null && versionFailure)
             {
                 this.Logger.OrchestrationVersionFailure(versioning.FailureStrategy.ToString(), failureDetails.ErrorMessage);
                 if (versioning.FailureStrategy == DurableTaskWorkerOptions.VersionFailureStrategy.Fail)
@@ -962,7 +912,6 @@ sealed partial class GrpcDurableTaskWorker
             }
             else
             {
-                // This is the case for failures that happened *outside* the orchestrator executor
                 response = new P.OrchestratorResponse
                 {
                     InstanceId = request.InstanceId,
@@ -982,7 +931,7 @@ sealed partial class GrpcDurableTaskWorker
             }
 
             P.OrchestratorAction? completeOrchestrationAction = await this.PrepareOrchestratorResponseAsync(
-                response, entityConversionState, cancellationToken);
+                response, lockTracker, cancellationToken);
 
             if (completeOrchestrationAction is not null)
             {
@@ -1021,7 +970,8 @@ sealed partial class GrpcDurableTaskWorker
             string completionToken = workItem.CompletionToken;
             using Activity? traceActivity = TraceHelper.StartTraceActivityForTaskExecution(request);
 
-            OrchestrationInstance instance = request.OrchestrationInstance.ToCore();
+            OrchestrationInstance instance = request.OrchestrationInstance.ToOrchestrationInstance()
+                ?? new OrchestrationInstance(string.Empty);
             if (this.Logger.IsEnabled(LogLevel.Debug))
             {
                 string rawInput = request.Input;
@@ -1031,9 +981,6 @@ sealed partial class GrpcDurableTaskWorker
 
             P.TaskFailureDetails? failureDetails = null;
             TaskName name = new(request.Name);
-            TaskContext innerContext = new(instance, request.Name, request.Version ?? string.Empty, request.TaskId);
-            innerContext.ExceptionPropertiesProvider = this.exceptionPropertiesProvider;
-
             string? output = null;
 
             bool versioningFailed = false;
@@ -1050,20 +997,29 @@ sealed partial class GrpcDurableTaskWorker
                     TaskVersion requestedVersion = string.IsNullOrWhiteSpace(request.Version)
                         ? default
                         : new TaskVersion(request.Version);
-                    bool found = this.worker.Factory is IVersionedTaskFactory versionedFactory
-                        ? versionedFactory.TryCreateActivity(
-                            name,
-                            requestedVersion,
-                            scope.ServiceProvider,
-                            out ITaskActivity? activity)
-                        : this.worker.Factory.TryCreateActivity(name, scope.ServiceProvider, out activity);
+                    bool found = this.worker.Factory.TryCreateActivity(
+                        name,
+                        requestedVersion,
+                        scope.ServiceProvider,
+                        out ITaskActivity? activity);
 
-                    if (found)
+                    if (found && activity is not null)
                     {
-                        // Both the factory invocation and the RunAsync could involve user code and need to be handled as
-                        // part of try/catch.
-                        TaskActivity shim = this.shimFactory.CreateActivity(name, activity);
-                        output = await shim.RunAsync(innerContext, request.Input);
+                        ActivityExecutionRequest executionRequest = new(
+                            instance,
+                            request.Name,
+                            request.Version,
+                            request.TaskId,
+                            request.Input,
+                            request.Tags.Count > 0 ? new Dictionary<string, string>(request.Tags) : null,
+                            request.ParentTraceContext.ToTraceContext());
+                        TaskActivityExecutor executor = new(
+                            this.worker.grpcOptions.DataConverter,
+                            this.worker.loggerFactory,
+                            this.exceptionPropertiesProvider);
+                        ActivityExecutionResult activityResult = await executor.ExecuteAsync(executionRequest, activity);
+                        output = activityResult.Result;
+                        failureDetails = activityResult.FailureDetails.ToProtobuf();
                     }
                     else
                     {
@@ -1080,7 +1036,7 @@ sealed partial class GrpcDurableTaskWorker
                 }
                 catch (Exception applicationException)
                 {
-                    failureDetails = applicationException.ToTaskFailureDetails(this.exceptionPropertiesProvider);
+                    failureDetails = applicationException.ToProtobufFailureDetails(this.exceptionPropertiesProvider);
                 }
             }
             else
@@ -1128,7 +1084,6 @@ sealed partial class GrpcDurableTaskWorker
                 CompletionToken = completionToken,
             };
 
-            // Stop the trace activity here to avoid including the completion time in the latency calculation
             traceActivity?.Stop();
 
             await this.ExecuteWithRetryAsync(
@@ -1143,62 +1098,52 @@ sealed partial class GrpcDurableTaskWorker
             string? completionToken = null,
             List<P.OperationInfo>? operationInfos = null)
         {
-            var coreEntityId = DTCore.Entities.EntityId.FromString(batchRequest.InstanceId!);
-            EntityId entityId = new(coreEntityId.Name, coreEntityId.Key);
-
-            TaskName name = new(entityId.Name);
-
-            EntityBatchResult? batchResult;
+            TaskName name = new(batchRequest.InstanceId.Name);
+            EntityBatchResult batchResult;
 
             try
             {
                 await using AsyncServiceScope scope = this.worker.services.CreateAsyncScope();
-                IDurableTaskFactory2 factory = (IDurableTaskFactory2)this.worker.Factory;
-
-                if (factory.TryCreateEntity(name, scope.ServiceProvider, out ITaskEntity? entity))
+                if (this.worker.Factory.TryCreateEntity(name, scope.ServiceProvider, out ITaskEntity? entity)
+                    && entity is not null)
                 {
-                    // Both the factory invocation and the RunAsync could involve user code and need to be handled as
-                    // part of try/catch.
-                    TaskEntity shim = this.shimFactory.CreateEntity(name, entity, entityId);
-                    batchResult = await shim.ExecuteOperationBatchAsync(batchRequest);
+                    TaskEntityExecutor executor = new(
+                        this.worker.grpcOptions.DataConverter,
+                        this.worker.loggerFactory,
+                        this.exceptionPropertiesProvider);
+                    batchResult = await executor.ExecuteBatchAsync(batchRequest, entity);
                 }
                 else
                 {
-                    // we could not find the entity. This is considered an application error,
-                    // so we return a non-retriable error-OperationResult for each operation in the batch.
-                    batchResult = new EntityBatchResult()
-                    {
-                        Actions = [], // no actions
-                        EntityState = batchRequest.EntityState, // state is unmodified
-                        Results = Enumerable.Repeat(
-                            new OperationResult()
-                            {
-                                FailureDetails = new FailureDetails(
-                                    errorType: "EntityTaskNotFound",
-                                    errorMessage: $"No entity task named '{name}' was found.",
-                                    stackTrace: null,
-                                    innerFailure: null,
-                                    isNonRetriable: true),
-                            },
-                            batchRequest.Operations!.Count).ToList(),
-                        FailureDetails = null,
-                    };
+                    TaskFailureDetails notFound = new(
+                        ErrorType: "EntityTaskNotFound",
+                        ErrorMessage: $"No entity task named '{name}' was found.",
+                        StackTrace: null,
+                        InnerFailure: null,
+                        Properties: null,
+                        IsNonRetriable: true);
+
+                    batchResult = new EntityBatchResult(
+                        EntityState: batchRequest.EntityState,
+                        Results: Enumerable.Repeat(new EntityOperationResult(FailureDetails: notFound), batchRequest.Operations.Count).ToList(),
+                        Actions: [],
+                        FailureDetails: null);
                 }
             }
             catch (Exception frameworkException)
             {
-                // return a result with failure details.
-                // this will cause the batch to be abandoned and retried
-                // (possibly after a delay and on a different worker).
-                batchResult = new EntityBatchResult()
-                {
-                    FailureDetails = new FailureDetails(frameworkException),
-                };
+                batchResult = new EntityBatchResult(
+                    EntityState: batchRequest.EntityState,
+                    Results: [],
+                    Actions: [],
+                    FailureDetails: TaskFailureDetails.FromException(
+                        frameworkException,
+                        this.exceptionPropertiesProvider?.GetExceptionProperties(frameworkException)));
             }
 
-            P.EntityBatchResult response = batchResult.ToEntityBatchResult(
+            P.EntityBatchResult response = batchResult.ToProtobuf(
                 completionToken,
-                operationInfos?.Take(batchResult.Results?.Count ?? 0));
+                operationInfos?.Take(batchResult.Results.Count));
 
             await this.ExecuteWithRetryAsync(
                 async () => await this.client.CompleteEntityTaskAsync(response, cancellationToken: cancellation),
@@ -1208,7 +1153,7 @@ sealed partial class GrpcDurableTaskWorker
 
         async Task<P.OrchestratorAction?> PrepareOrchestratorResponseAsync(
             P.OrchestratorResponse response,
-            ProtoUtils.EntityConversionState? entityConversionState,
+            WorkerProtoUtils.EntityLockTracker? lockTracker,
             CancellationToken cancellationToken)
         {
             if (this.internalOptions.PrepareOrchestratorResponseAsync is { } prepareResponse)
@@ -1220,7 +1165,7 @@ sealed partial class GrpcDurableTaskWorker
                 action => action.CompleteOrchestration is not null);
             if (completion is not null)
             {
-                entityConversionState?.InsertMissingUnlocks(response, completion);
+                lockTracker?.InsertMissingUnlocks(response, completion);
             }
 
             // Measure the full response after payload uploads and entity cleanup.
@@ -1229,9 +1174,7 @@ sealed partial class GrpcDurableTaskWorker
             {
                 // Keep releases that were already added or sent by the orchestrator.
                 P.OrchestratorAction[] unlocks = [.. response.Actions.Where(action =>
-                    action.SendEntityMessage?.EntityUnlockSent is not null
-                    || (action.SendEvent is { Name: "release", Instance: { } instance }
-                        && DTCore.Common.Entities.IsEntityInstance(instance.InstanceId))),];
+                    action.SendEntityMessage?.EntityUnlockSent is not null),];
                 response.Actions.Clear();
                 response.Actions.AddRange(unlocks);
                 response.CustomStatus = null;
@@ -1254,7 +1197,7 @@ sealed partial class GrpcDurableTaskWorker
                 response.Actions.Add(completion);
 
                 // A newly failed response must also release any locks still held.
-                entityConversionState?.InsertMissingUnlocks(response, completion);
+                lockTracker?.InsertMissingUnlocks(response, completion);
             }
 
             return completion;

@@ -3,8 +3,6 @@
 
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
-using CoreFailureDetails = DurableTask.Core.FailureDetails;
-using CoreOrchestrationException = DurableTask.Core.Exceptions.OrchestrationException;
 
 namespace Microsoft.DurableTask;
 
@@ -16,9 +14,43 @@ namespace Microsoft.DurableTask;
 /// <param name="StackTrace">The stack trace of the failure.</param>
 /// <param name="InnerFailure">The inner cause of the task failure.</param>
 /// <param name="Properties">Additional properties associated with the exception.</param>
-public record TaskFailureDetails(string ErrorType, string ErrorMessage, string? StackTrace, TaskFailureDetails? InnerFailure, IDictionary<string, object?>? Properties)
+/// <param name="IsNonRetriable">A value indicating whether the failure is non-retriable.</param>
+public record TaskFailureDetails(
+    string ErrorType,
+    string ErrorMessage,
+    string? StackTrace,
+    TaskFailureDetails? InnerFailure,
+    IDictionary<string, object?>? Properties,
+    bool IsNonRetriable = false)
 {
     Type? loadedExceptionType;
+
+    /// <summary>
+    /// Creates a task failure details from an <see cref="Exception" />.
+    /// </summary>
+    /// <param name="exception">The exception to use.</param>
+    /// <returns>A new task failure details.</returns>
+    public static TaskFailureDetails FromException(Exception exception)
+    {
+        Check.NotNull(exception);
+        return FromExceptionRecursive(exception, properties: null, isNonRetriable: false);
+    }
+
+    /// <summary>
+    /// Creates a task failure details from an <see cref="Exception" /> with optional custom properties.
+    /// </summary>
+    /// <param name="exception">The exception to use.</param>
+    /// <param name="properties">Optional custom properties associated with the failure.</param>
+    /// <param name="isNonRetriable">A value indicating whether the failure is non-retriable.</param>
+    /// <returns>A new task failure details.</returns>
+    public static TaskFailureDetails FromException(
+        Exception exception,
+        IDictionary<string, object?>? properties,
+        bool isNonRetriable = false)
+    {
+        Check.NotNull(exception);
+        return FromExceptionRecursive(exception, properties, isNonRetriable);
+    }
 
     /// <summary>
     /// Gets a debug-friendly description of the failure information.
@@ -82,7 +114,7 @@ public record TaskFailureDetails(string ErrorType, string ErrorMessage, string? 
             List<Type> matchingExceptionTypes = AppDomain.CurrentDomain.GetAssemblies()
                 .Select(a => a.GetType(this.ErrorType, throwOnError: false))
                 .Where(t => t is not null)
-                .ToList();
+                .ToList()!;
             if (matchingExceptionTypes.Count == 1)
             {
                 this.loadedExceptionType = matchingExceptionTypes[0];
@@ -102,92 +134,34 @@ public record TaskFailureDetails(string ErrorType, string ErrorMessage, string? 
         return targetBaseExceptionType.IsAssignableFrom(this.loadedExceptionType);
     }
 
-    /// <summary>
-    /// Creates a task failure details from an <see cref="Exception" />.
-    /// </summary>
-    /// <param name="exception">The exception to use.</param>
-    /// <returns>A new task failure details.</returns>
-    public static TaskFailureDetails FromException(Exception exception)
-    {
-        Check.NotNull(exception);
-        return FromExceptionRecursive(exception);
-    }
-
-    /// <summary>
-    /// Converts this task failure details to a <see cref="CoreFailureDetails"/> instance.
-    /// </summary>
-    /// <returns>A new <see cref="CoreFailureDetails"/> instance.</returns>
-    internal CoreFailureDetails ToCoreFailureDetails()
-    {
-        return new CoreFailureDetails(
-            this.ErrorType,
-            this.ErrorMessage,
-            this.StackTrace,
-            this.InnerFailure?.ToCoreFailureDetails(),
-            isNonRetriable: false,
-            this.Properties);
-    }
-
-    /// <summary>
-    /// Creates a task failure details from a <see cref="CoreFailureDetails"/> instance.
-    /// </summary>
-    /// <param name="coreFailureDetails">The core failure details to use.</param>
-    /// <returns>A new task failure details.</returns>
-    [return: NotNullIfNotNull(nameof(coreFailureDetails))]
-    internal static TaskFailureDetails? FromCoreFailureDetails(CoreFailureDetails? coreFailureDetails)
-    {
-        if (coreFailureDetails is null)
-        {
-            return null;
-        }
-
-        return new TaskFailureDetails(
-            coreFailureDetails.ErrorType,
-            coreFailureDetails.ErrorMessage,
-            coreFailureDetails.StackTrace,
-            FromCoreFailureDetails(coreFailureDetails.InnerFailure),
-            coreFailureDetails.Properties);
-    }
-
     [return: NotNullIfNotNull(nameof(exception))]
-    static TaskFailureDetails? FromExceptionRecursive(Exception? exception)
+    static TaskFailureDetails? FromExceptionRecursive(
+        Exception? exception,
+        IDictionary<string, object?>? properties,
+        bool isNonRetriable)
     {
         if (exception is null)
         {
             return null;
         }
 
-        if (exception is CoreOrchestrationException coreEx)
+        if (exception is TaskFailedException taskFailedException)
         {
             return new TaskFailureDetails(
-                coreEx.FailureDetails?.ErrorType ?? "(unknown)",
-                coreEx.FailureDetails?.ErrorMessage ?? "(unknown)",
-                coreEx.FailureDetails?.StackTrace,
-                FromCoreFailureDetailsRecursive(coreEx.FailureDetails?.InnerFailure) ?? FromExceptionRecursive(coreEx.InnerException),
-                coreEx.FailureDetails?.Properties);
+                taskFailedException.GetType().FullName ?? taskFailedException.GetType().ToString(),
+                taskFailedException.Message,
+                taskFailedException.StackTrace,
+                taskFailedException.FailureDetails,
+                properties ?? taskFailedException.FailureDetails.Properties,
+                isNonRetriable || taskFailedException.FailureDetails.IsNonRetriable);
         }
 
-        // might need to udpate this later
         return new TaskFailureDetails(
-            exception.GetType().ToString(),
+            exception.GetType().FullName ?? exception.GetType().ToString(),
             exception.Message,
             exception.StackTrace,
-            FromExceptionRecursive(exception.InnerException),
-            null);
-    }
-
-    static TaskFailureDetails? FromCoreFailureDetailsRecursive(CoreFailureDetails? coreFailureDetails)
-    {
-        if (coreFailureDetails is null)
-        {
-            return null;
-        }
-
-        return new TaskFailureDetails(
-            coreFailureDetails.ErrorType,
-            coreFailureDetails.ErrorMessage,
-            coreFailureDetails.StackTrace,
-            FromCoreFailureDetailsRecursive(coreFailureDetails.InnerFailure),
-            coreFailureDetails.Properties);
+            FromExceptionRecursive(exception.InnerException, properties: null, isNonRetriable: false),
+            properties,
+            isNonRetriable);
     }
 }

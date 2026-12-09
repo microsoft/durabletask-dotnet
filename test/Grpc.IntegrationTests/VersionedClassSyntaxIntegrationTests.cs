@@ -2,9 +2,8 @@
 // Licensed under the MIT License.
 
 using System.Collections.Generic;
-using DurableTask.Core.History;
+using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Client;
-using Microsoft.DurableTask.Testing.Sidecar.Grpc;
 using Microsoft.DurableTask.Worker;
 using Xunit.Abstractions;
 using static Microsoft.DurableTask.Grpc.Tests.VersionedClassSyntaxTestOrchestration;

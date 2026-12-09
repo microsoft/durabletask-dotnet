@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using Microsoft.DurableTask;
 using Microsoft.DurableTask.Client;
 using Microsoft.DurableTask.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -103,9 +104,9 @@ public class WebApplicationFactoryIntegrationTests : IAsyncLifetime
     /// Verifies InMemoryOrchestrationService is accessible from DI.
     /// </summary>
     [Fact]
-    public async Task InMemoryOrchestrationService_IsAccessible()
+    public void InMemoryBackend_IsAccessible()
     {
-        var orchestrationService = this.host.Services.GetInMemoryOrchestrationService();
-        Assert.NotNull(orchestrationService);
+        InMemoryDurableTaskBackend backend = this.host.Services.GetInMemoryBackend();
+        Assert.NotNull(backend);
     }
 }

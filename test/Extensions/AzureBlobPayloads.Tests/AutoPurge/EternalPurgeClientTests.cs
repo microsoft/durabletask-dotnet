@@ -338,7 +338,7 @@ public class EternalPurgeClientTests
     }
 
     static GrpcDurableTaskClient CreateClient(RecordingInvoker invoker) =>
-        new("test", new GrpcDurableTaskClientOptions { CallInvoker = invoker, EnableEntitySupport = false }, NullLogger.Instance);
+        new("test", new GrpcDurableTaskClientOptions { CallInvoker = invoker }, NullLogger.Instance);
 
     static P.GetInstanceResponse State(P.OrchestrationStatus status, string name = RunnerName, string id = RunnerId) => new()
     {

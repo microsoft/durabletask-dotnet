@@ -365,7 +365,6 @@ public class GrpcDurableTaskWorkerInterceptorsTests
             workerOptions: new OptionsMonitorStub<DurableTaskWorkerOptions>(new DurableTaskWorkerOptions()),
             services: Mock.Of<IServiceProvider>(),
             loggerFactory: NullLoggerFactory.Instance,
-            orchestrationFilter: null,
             exceptionPropertiesProvider: null,
             workItemFiltersMonitor: null);
     }

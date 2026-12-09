@@ -32,7 +32,7 @@ public class BlobPurgeJobOrchestratorTests
         Assert.Equal(driver.Now.AddMinutes(1), timer.CreateTimer.FireAt.ToDateTime());
         Assert.Contains("\"Status\":\"Waiting\"", driver.Response.CustomStatus);
         driver.Turn(Driver.Configure(777));
-        Assert.Equal("[777]", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+        Assert.Equal("777", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
         Assert.DoesNotContain(driver.Response.Actions, a => a.CreateTimer is not null || a.CompleteOrchestration is not null);
     }
 
@@ -42,7 +42,7 @@ public class BlobPurgeJobOrchestratorTests
         // Arrange - events received after execution starts apply at the next cycle boundary.
         Driver driver = new(new BlobPurgeJobRunRequest(100), Driver.Configure(200), Driver.Configure(300));
         P.OrchestratorAction fetch = driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity));
-        Assert.Equal("[100]", fetch.ScheduleTask.Input);
+        Assert.Equal("100", fetch.ScheduleTask.Input);
 
         // Act - the first event completed the one waiter; later events are buffered before its replacement exists.
         driver.Turn(Driver.Configure(400), Driver.Configure(500));
@@ -50,7 +50,7 @@ public class BlobPurgeJobOrchestratorTests
         driver.Complete(fetch, Array.Empty<LargePayloadTombstone>());
 
         // Assert - cancellation does not leave an extra active idle timer or a competing configuration waiter.
-        Assert.Equal("[500]", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+        Assert.Equal("500", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
         driver.Turn(Driver.Configure(600));
         Assert.Empty(driver.Response.Actions);
     }
@@ -82,7 +82,7 @@ public class BlobPurgeJobOrchestratorTests
         Driver nextDriver = new(next, forwarded.Clone());
         P.OrchestratorAction nextFetch = nextDriver.SingleActivity(nameof(GetLargePayloadTombstonesActivity));
         nextDriver.Complete(nextFetch, Array.Empty<LargePayloadTombstone>());
-        Assert.Equal("[800]", nextDriver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+        Assert.Equal("800", nextDriver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
         Assert.Equal(driver.Response.ToByteArray(), driver.ReplayLastTurn().ToByteArray());
     }
 
@@ -163,23 +163,23 @@ public class BlobPurgeJobOrchestratorTests
             Assert.InRange(wave.Length, 1, 4);
             foreach (P.OrchestratorAction action in wave)
             {
-                string[][] inputs = JsonDataConverter.Default.Deserialize<string[][]>(action.ScheduleTask.Input)!;
-                Assert.Equal(50, inputs[0].Length);
-                storageTokens.AddRange(inputs[0]);
+                string[] inputs = JsonDataConverter.Default.Deserialize<string[]>(action.ScheduleTask.Input)!;
+                Assert.Equal(50, inputs.Length);
+                storageTokens.AddRange(inputs);
             }
             chunks += wave.Length;
             driver.Turn(wave.Select(a => Driver.ActivityCompleted(a,
                 Enumerable.Repeat(new BlobPurgeOutcome(disposition), 50).ToArray())).ToArray());
         }
         P.OrchestratorAction report = driver.SingleActivity(nameof(ReportLargePayloadPurgeResultsActivity));
-        LargePayloadPurgeResult[][] reports = JsonDataConverter.Default.Deserialize<LargePayloadPurgeResult[][]>(report.ScheduleTask.Input)!;
+        LargePayloadPurgeResult[] reports = JsonDataConverter.Default.Deserialize<LargePayloadPurgeResult[]>(report.ScheduleTask.Input)!;
         driver.Complete(report, null);
 
         // Assert
         Assert.Equal(10, chunks);
         Assert.Equal(batch.Select(t => t.PayloadToken), storageTokens);
-        Assert.Equal(batch.Select(t => t.TombstoneToken), reports[0].Select(r => r.TombstoneToken));
-        Assert.All(reports[0], r => Assert.Equal(disposition, r.Disposition));
+        Assert.Equal(batch.Select(t => t.TombstoneToken), reports.Select(r => r.TombstoneToken));
+        Assert.All(reports, r => Assert.Equal(disposition, r.Disposition));
         Assert.Contains($"\"PurgedCount\":{(disposition == LargePayloadPurgeDisposition.Deleted ? 507 : 7)}", driver.Response.CustomStatus);
         if (disposition == LargePayloadPurgeDisposition.Retry)
         {
@@ -187,7 +187,7 @@ public class BlobPurgeJobOrchestratorTests
             Assert.NotNull(timer.CreateTimer);
             Assert.Equal(driver.Now.AddMinutes(1), timer.CreateTimer.FireAt.ToDateTime());
             driver.Turn(Driver.Configure(400));
-            Assert.Equal("[400]", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+            Assert.Equal("400", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
             Assert.DoesNotContain(driver.Response.Actions, action => action.CreateTimer is not null);
         }
         else
@@ -220,7 +220,7 @@ public class BlobPurgeJobOrchestratorTests
         Assert.Equal(driver.Response.ToByteArray(), driver.ReplayLastTurn().ToByteArray());
         if (previousCycles == 0)
         {
-            Assert.Equal("[400]", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+            Assert.Equal("400", driver.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
             Assert.Equal("{\"Status\":\"Running\",\"BatchSize\":400,\"PurgedCount\":9}", driver.Response.CustomStatus);
         }
         else
@@ -230,7 +230,7 @@ public class BlobPurgeJobOrchestratorTests
             Assert.Equal("{\"PurgeBatchSize\":400,\"PurgedCount\":9}", can.Result);
             BlobPurgeJobRunRequest next = JsonDataConverter.Default.Deserialize<BlobPurgeJobRunRequest>(can.Result)!;
             Driver continued = new(next);
-            Assert.Equal("[400]", continued.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+            Assert.Equal("400", continued.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
             Assert.Equal("{\"Status\":\"Running\",\"BatchSize\":400,\"PurgedCount\":9}", continued.Response.CustomStatus);
         }
     }
@@ -259,9 +259,9 @@ public class BlobPurgeJobOrchestratorTests
         BlobPurgeJobRunRequest next = JsonDataConverter.Default.Deserialize<BlobPurgeJobRunRequest>(can.Result)!;
         Driver continued = new(next, forwarded.Clone());
         P.OrchestratorAction fetch = continued.SingleActivity(nameof(GetLargePayloadTombstonesActivity));
-        Assert.Equal("[333]", fetch.ScheduleTask.Input);
+        Assert.Equal("333", fetch.ScheduleTask.Input);
         continued.Complete(fetch, Array.Empty<LargePayloadTombstone>());
-        Assert.Equal("[444]", continued.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
+        Assert.Equal("444", continued.SingleActivity(nameof(GetLargePayloadTombstonesActivity)).ScheduleTask.Input);
         Assert.Equal("{\"Status\":\"Running\",\"BatchSize\":444,\"PurgedCount\":7}", continued.Response.CustomStatus);
     }
 

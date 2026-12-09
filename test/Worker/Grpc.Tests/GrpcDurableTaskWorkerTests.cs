@@ -6,8 +6,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using Azure;
-using DurableTask.Core;
-using DurableTask.Core.History;
+using Microsoft.DurableTask.History;
+using Microsoft.DurableTask.Worker.Execution;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
@@ -58,7 +58,7 @@ public class GrpcDurableTaskWorkerTests
     [CombinatorialData]
     public async Task ProcessorExecuteAsync_HydrationFailure_AbandonsOnlyFailedDeliveryAsync(
         [CombinatorialValues(P.WorkItem.RequestOneofCase.ActivityRequest, P.WorkItem.RequestOneofCase.OrchestratorRequest,
-            P.WorkItem.RequestOneofCase.EntityRequest, P.WorkItem.RequestOneofCase.EntityRequestV2)] P.WorkItem.RequestOneofCase kind,
+            P.WorkItem.RequestOneofCase.EntityRequestV2)] P.WorkItem.RequestOneofCase kind,
         [CombinatorialValues(0, 403, 404)] int storageStatus,
         [CombinatorialValues(StatusCode.OK, StatusCode.NotFound, StatusCode.Unavailable, StatusCode.PermissionDenied)] StatusCode abandonStatus)
     {
@@ -71,7 +71,6 @@ public class GrpcDurableTaskWorkerTests
             {
                 NewEvents = { new P.HistoryEvent { ExecutionStarted = new P.ExecutionStartedEvent { Input = Token } } },
             } },
-            P.WorkItem.RequestOneofCase.EntityRequest => new() { EntityRequest = new P.EntityBatchRequest { EntityState = Token } },
             _ => new() { EntityRequestV2 = new P.EntityRequest { EntityState = Token } },
         };
         failed.CompletionToken = "failed";
@@ -382,7 +381,7 @@ public class GrpcDurableTaskWorkerTests
         options.Internal.SilentDisconnectTimeout = TimeSpan.Zero;
         using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
         TestLogProvider logs = new(new NullOutput());
-        DurableTaskWorkerOptions workerOptions = new() { Logging = { UseLegacyCategories = false } };
+        DurableTaskWorkerOptions workerOptions = new() { };
         GrpcDurableTaskWorker worker = CreateActivityWorker(options, workerOptions, new SimpleLoggerFactory(logs), services);
         object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
         using CancellationTokenSource shutdown = new();
@@ -506,65 +505,6 @@ public class GrpcDurableTaskWorkerTests
         Assert.True(cancelledInMoveNext);
     }
 
-    [Theory]
-    [InlineData(StatusCode.OK)]
-    [InlineData(StatusCode.Unavailable)]
-    [InlineData(StatusCode.NotFound)]
-    public async Task FilterRejection_OnlyAbandonsNeverCompletesAsync(StatusCode abandonStatus)
-    {
-        // Arrange
-        Mock<IOrchestrationFilter> filter = new();
-        filter.Setup(f => f.IsOrchestrationValidAsync(It.IsAny<OrchestrationFilterParameters>(), It.IsAny<CancellationToken>()))
-            .Returns(new ValueTask<bool>(false));
-        List<string> operations = [];
-        ScriptedWorkerCallInvoker invoker = new((_, _) => throw new NotSupportedException(), (_, _) => throw new NotSupportedException())
-        {
-            UnaryResponse = (method, _, _) =>
-            {
-                operations.Add(method);
-                if (method == "CompleteOrchestratorTask")
-                {
-                    return Task.FromResult<object>(new P.CompleteTaskResponse());
-                }
-
-                if (abandonStatus != StatusCode.OK)
-                {
-                    throw new RpcException(new Status(abandonStatus, "Abandon did not confirm settlement"));
-                }
-
-                return Task.FromResult<object>(new P.AbandonOrchestrationTaskResponse());
-            },
-        };
-        GrpcDurableTaskWorkerOptions options = new();
-        options.Internal.TransientRetryMaxAttempts = 1;
-        using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
-        object processor = CreateProcessor(CreateWorker(options), new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker), filter.Object);
-        P.WorkItem delivery = new()
-        {
-            CompletionToken = "filtered",
-            OrchestratorRequest = new P.OrchestratorRequest
-            {
-                InstanceId = "instance",
-                NewEvents = { new P.HistoryEvent
-                {
-                    Timestamp = new Timestamp(),
-                    ExecutionStarted = new P.ExecutionStartedEvent
-                    {
-                        Name = "Filtered", OrchestrationInstance = new P.OrchestrationInstance { InstanceId = "instance" },
-                    },
-                } },
-            },
-        };
-
-        // Act
-        await (Task)OnRunOrchestratorAsyncMethod.Invoke(processor, [delivery, recovery, CancellationToken.None])!;
-
-        // Assert
-        Assert.Equal(new[] { "AbandonTaskOrchestratorWorkItem" }, operations);
-        Assert.Equal(abandonStatus != StatusCode.OK, recovery.IsDraining);
-        filter.Verify(f => f.IsOrchestrationValidAsync(It.IsAny<OrchestrationFilterParameters>(), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
     [Fact]
     public async Task UnconfirmedPayloadAbandon_DrainsAndCountsFailureBeforeOtherHandlerSettlesAsync()
     {
@@ -622,7 +562,7 @@ public class GrpcDurableTaskWorkerTests
         using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
         GrpcDurableTaskWorkerOptions options = new() { ReconnectOnUnconfirmedAbandonment = true };
         options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
-        GrpcDurableTaskWorker worker = CreateActivityWorker(options, new() { Logging = { UseLegacyCategories = false } }, new SimpleLoggerFactory(logs), services);
+        GrpcDurableTaskWorker worker = CreateActivityWorker(options, new() { }, new SimpleLoggerFactory(logs), services);
         object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
 
         // Act
@@ -705,7 +645,7 @@ public class GrpcDurableTaskWorkerTests
         };
         TestLogProvider logs = new(new NullOutput());
         using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
-        GrpcDurableTaskWorker worker = CreateActivityWorker(options, new() { Logging = { UseLegacyCategories = false } }, new SimpleLoggerFactory(logs), services);
+        GrpcDurableTaskWorker worker = CreateActivityWorker(options, new() { }, new SimpleLoggerFactory(logs), services);
         object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
 
         // Act
@@ -766,7 +706,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         using CancellationTokenSource stoppingToken = new();
@@ -831,7 +770,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         using CancellationTokenSource stoppingToken = new();
@@ -885,7 +823,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         ScriptedWorkerCallInvoker callInvoker = new(
@@ -920,7 +857,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         TaskCompletionSource secondStreamOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1036,7 +972,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         GrpcDurableTaskWorker worker = CreateActivityWorker(grpcOptions, workerOptions, new SimpleLoggerFactory(logProvider));
@@ -1233,7 +1168,7 @@ public class GrpcDurableTaskWorkerTests
         TestLogProvider logProvider = new(new NullOutput());
         GrpcDurableTaskWorker worker = CreateActivityWorker(
             new GrpcDurableTaskWorkerOptions(),
-            new DurableTaskWorkerOptions { Logging = { UseLegacyCategories = false } },
+            new DurableTaskWorkerOptions { },
             new SimpleLoggerFactory(logProvider));
         Mock<P.TaskHubSidecarService.TaskHubSidecarServiceClient> clientMock = new(
             MockBehavior.Strict,
@@ -1339,7 +1274,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         ScriptedWorkerCallInvoker callInvoker = new(
@@ -1378,7 +1312,6 @@ public class GrpcDurableTaskWorkerTests
 
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
         TestLogProvider logProvider = new(new NullOutput());
         using CancellationTokenSource stoppingToken = new();
@@ -1706,6 +1639,7 @@ public class GrpcDurableTaskWorkerTests
         factoryMock
             .Setup(factory => factory.TryCreateOrchestrator(
                 It.IsAny<TaskName>(),
+                It.IsAny<TaskVersion>(),
                 It.IsAny<IServiceProvider>(),
                 out It.Ref<ITaskOrchestrator?>.IsAny))
             .Returns(false);
@@ -2459,7 +2393,6 @@ public class GrpcDurableTaskWorkerTests
                 Version = "1",
                 MatchStrategy = DurableTaskWorkerOptions.VersionMatchStrategy.Strict,
             },
-            Logging = { UseLegacyCategories = false },
         };
 
         // Act
@@ -2475,7 +2408,6 @@ public class GrpcDurableTaskWorkerTests
         // Arrange
         DurableTaskWorkerOptions workerOptions = new()
         {
-            Logging = { UseLegacyCategories = false },
         };
 
         // Act
@@ -2496,7 +2428,6 @@ public class GrpcDurableTaskWorkerTests
                 Version = "1",
                 MatchStrategy = DurableTaskWorkerOptions.VersionMatchStrategy.Strict,
             },
-            Logging = { UseLegacyCategories = false },
         };
 
         // Act
@@ -2544,9 +2475,10 @@ public class GrpcDurableTaskWorkerTests
         factoryMock
             .Setup(factory => factory.TryCreateActivity(
                 It.Is<TaskName>(name => name.Name == "MyActivity"),
+                It.IsAny<TaskVersion>(),
                 It.IsAny<IServiceProvider>(),
                 out It.Ref<ITaskActivity?>.IsAny))
-            .Returns((TaskName name, IServiceProvider serviceProvider, out ITaskActivity? activity) =>
+            .Returns((TaskName name, TaskVersion version, IServiceProvider serviceProvider, out ITaskActivity? activity) =>
             {
                 activity = new TestActivity();
                 return true;
@@ -2555,6 +2487,7 @@ public class GrpcDurableTaskWorkerTests
         factoryMock
             .Setup(factory => factory.TryCreateOrchestrator(
                 It.IsAny<TaskName>(),
+                It.IsAny<TaskVersion>(),
                 It.IsAny<IServiceProvider>(),
                 out It.Ref<ITaskOrchestrator?>.IsAny))
             .Returns(false);
@@ -2581,7 +2514,6 @@ public class GrpcDurableTaskWorkerTests
             workerOptions: new OptionsMonitorStub<DurableTaskWorkerOptions>(workerOptions),
             services: services,
             loggerFactory: loggerFactory,
-            orchestrationFilter: null,
             exceptionPropertiesProvider: null,
             workItemFiltersMonitor: null);
     }
@@ -2603,14 +2535,14 @@ public class GrpcDurableTaskWorkerTests
         return (Task)ExecuteAsyncMethod.Invoke(worker, new object?[] { cancellationToken })!;
     }
 
-    static object CreateProcessor(GrpcDurableTaskWorker worker, P.TaskHubSidecarService.TaskHubSidecarServiceClient client, IOrchestrationFilter? filter = null)
+    static object CreateProcessor(GrpcDurableTaskWorker worker, P.TaskHubSidecarService.TaskHubSidecarServiceClient client)
     {
         System.Type processorType = typeof(GrpcDurableTaskWorker).GetNestedType("Processor", BindingFlags.NonPublic)!;
         return Activator.CreateInstance(
             processorType,
             BindingFlags.Public | BindingFlags.Instance,
             binder: null,
-            args: new object?[] { worker, client, filter, null },
+            args: new object?[] { worker, client, null },
             culture: null)!;
     }
 

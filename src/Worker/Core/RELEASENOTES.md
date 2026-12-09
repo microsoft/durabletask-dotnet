@@ -1,2 +1,5 @@
+- v2.0.0-preview.1: Target `net10.0`, remove `DurableTask.Core` shims and `ExceptionPropertiesProviderAdapter`, and add native .NET orchestration, activity, and entity executors (`TaskOrchestrationExecutor`, `TaskActivityExecutor`, `TaskEntityExecutor`, `IDurableTaskExecutor`) with immutable action and entity batch records.
+- Merge `IDurableTaskFactory2` and `IVersionedTaskFactory` into `IDurableTaskFactory`.
+- Remove `EnableEntitySupport`, `LoggingOptions.UseLegacyCategories`, and experimental `IOrchestrationFilter`.
 - Add new `IDurableTaskWorkerBuilder AddDurableTaskWorker(IServiceCollection, string?)` API
 - Release cancellation registrations after external-event waits complete so live token sources do not retain completed waits and their payloads.

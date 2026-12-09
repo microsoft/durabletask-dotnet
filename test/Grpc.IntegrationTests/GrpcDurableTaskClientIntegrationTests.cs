@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics.CodeAnalysis;
-using DurableTask.Core.Exceptions;
 using FluentAssertions;
 using FluentAssertions.Execution;
 using Grpc.Core;
@@ -75,18 +74,8 @@ public class DurableTaskGrpcClientIntegrationTests : IntegrationTestBase
                 metadata.RuntimeStatus.Should().Be(status);
                 metadata.FailureDetails.Should().BeNull();
 
-                // InMemoryOrchestrationService always returns these in a query.
-                // The NotBeNull() here is to force this test failure when correct behavior
-                // is added, so we remember to change bellow to "BeNull()".
-                metadata.SerializedInput.Should().NotBeNull();
-                if (status == OrchestrationRuntimeStatus.Completed)
-                {
-                    metadata.SerializedOutput.Should().NotBeNull();
-                }
-                else
-                {
-                    metadata.SerializedOutput.Should().BeNull();
-                }
+                metadata.SerializedInput.Should().BeNull();
+                metadata.SerializedOutput.Should().BeNull();
             }
         }
 

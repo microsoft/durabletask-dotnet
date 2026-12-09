@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## v2.0.0-preview.1 (Unreleased)
+
+### Breaking changes
+
+- Remove the `Microsoft.Azure.DurableTask.Core` dependency from all v2 SDK packages and drop `Microsoft.DurableTask.Client.OrchestrationServiceClientShim`.
+- Target `net10.0` across v2 runtime, client, worker, gRPC, extension, and test-host packages (dropping `netstandard2.0`, `net6.0`, `net8.0`, and `Grpc.Core`; Roslyn analyzers and source generators remain on `netstandard2.0`).
+- Add immutable native history records under `Microsoft.DurableTask.History`, native `OrchestrationAlreadyExistsException` and `NonDeterministicOrchestrationException`, and move `OrchestrationRuntimeStatus` to `Microsoft.DurableTask`.
+- Update `DurableTaskClient.GetOrchestrationHistoryAsync` to return `Task<IReadOnlyList<HistoryEvent>>` using the native history types, and remove the obsolete plural `GetInstancesAsync` method in favor of abstract `GetInstanceAsync`.
+- Replace `DurableTask.Core` worker shims and `ExceptionPropertiesProviderAdapter` with native .NET executors (`TaskOrchestrationExecutor`, `TaskActivityExecutor`, `TaskEntityExecutor`, and `IDurableTaskExecutor`), immutable `Microsoft.DurableTask.Worker.Actions` records, and immutable `Microsoft.DurableTask.Worker.Entities` batch models for both gRPC workers and custom in-process runtimes.
+- Merge `IDurableTaskFactory2` and internal `IVersionedTaskFactory` into `IDurableTaskFactory`.
+- Replace `Microsoft.DurableTask.InProcessTestHost` with a native in-memory runtime (`InMemoryDurableTaskBackend`, `InMemoryDurableTaskClient`, `InMemoryDurableTaskWorker`) that runs in-process without gRPC or `DurableTask.Core`.
+- Remove legacy flags and obsolete APIs:
+  - Remove `EnableEntitySupport` from `DurableTaskClientOptions` and `DurableTaskWorkerOptions` (durable entities are always enabled).
+  - Remove legacy JSON-over-`EventSent`/`EventRaised` entity conversion (`ConvertOrchestrationEntityEvents` / `EntityConversions`) and legacy v1 `WorkItem.EntityRequest` worker dispatch; use explicit entity events and actions only.
+  - Remove `LoggingOptions.UseLegacyCategories` and `DualCategoryLogger` (emit specific v2 logging categories only).
+  - Remove `[Obsolete]` members: `RetryPolicy.Handle`, `RetryPolicy.HandleAsync`, `TaskFailedException.IsCausedByException<T>()`, `TaskName.Version`, `OrchestrationRuntimeStatus.Canceled`, `GrpcDurableTaskWorkerOptions.CompleteOrchestrationWorkItemChunkSizeInBytes` (and its min/max constants), and `[Obsolete("Experimental")] IOrchestrationFilter`.
+  - Remove v1 binary-compatibility shims on `SubOrchestrationOptions.Version`, `StartOrchestrationOptions` constructor parameter casing, and `DurableTaskRegistry` internal reflection properties.
+- Serialize activity inputs directly as single JSON values instead of wrapping them in single-element JSON arrays.
+
+### Other unreleased changes
 
 - Recover the Azure Durable Task Scheduler worker stream when work-item abandonment cannot be confirmed. Other gRPC backends that release deliveries on disconnect can opt in with `ReconnectOnUnconfirmedAbandonment` ([#850](https://github.com/microsoft/durabletask-dotnet/issues/850)).
 - Isolate incoming payload hydration failures to the failed delivery, preserving the shared work-item stream and unrelated in-flight work ([#825](https://github.com/microsoft/durabletask-dotnet/issues/825)).

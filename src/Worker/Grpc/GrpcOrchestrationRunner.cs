@@ -1,12 +1,13 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using DurableTask.Core;
-using DurableTask.Core.History;
 using Google.Protobuf;
-using Microsoft.DurableTask.Worker.Shims;
+using Microsoft.DurableTask.History;
+using Microsoft.DurableTask.Worker.Execution;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using P = Microsoft.DurableTask.Protobuf;
 
 namespace Microsoft.DurableTask.Worker.Grpc;
@@ -125,15 +126,15 @@ public static class GrpcOrchestrationRunner
             encodedOrchestratorRequest);
 
         List<HistoryEvent> pastEvents = request.PastEvents.Select(ProtoUtils.ConvertHistoryEvent).ToList();
-        IEnumerable<HistoryEvent> newEvents = request.NewEvents.Select(ProtoUtils.ConvertHistoryEvent);
+        List<HistoryEvent> newEvents = request.NewEvents.Select(ProtoUtils.ConvertHistoryEvent).ToList();
         Dictionary<string, object?> properties = request.Properties.ToDictionary(
-                pair => pair.Key,
-                pair => ProtoUtils.ConvertValueToObject(pair.Value));
+            pair => pair.Key,
+            pair => ProtoUtils.ConvertValueToObject(pair.Value));
 
-        OrchestratorExecutionResult? result = null;
-
+        OrchestrationExecutionResult? result = null;
         bool addToExtendedSessions = false;
         bool requiresHistory = false;
+
         GrpcInstanceRunnerUtils.ParseRequestPropertiesAndInitializeCache(
             properties,
             extendedSessionsCache,
@@ -142,20 +143,13 @@ public static class GrpcOrchestrationRunner
             out bool pastEventsIncluded,
             out MemoryCache? extendedSessions);
 
-        if (isExtendedSession && extendedSessions != null)
+        if (isExtendedSession && extendedSessions is not null)
         {
-            // If a history was provided, even if we already have an extended session stored, we always want to evict whatever state is in the cache and replace it with a new extended
-            // session based on the provided history
-            if (!pastEventsIncluded && extendedSessions.TryGetValue(request.InstanceId, out ExtendedSessionState? extendedSessionState) && extendedSessionState is not null)
+            if (!pastEventsIncluded
+                && extendedSessions.TryGetValue(request.InstanceId, out ExtendedSessionState? extendedSessionState)
+                && extendedSessionState is not null)
             {
-                OrchestrationRuntimeState runtimeState = extendedSessionState!.RuntimeState;
-                runtimeState.NewEvents.Clear();
-                foreach (HistoryEvent newEvent in newEvents)
-                {
-                    runtimeState.AddEvent(newEvent);
-                }
-
-                result = extendedSessionState.OrchestrationExecutor.ExecuteNewEvents();
+                result = extendedSessionState.OrchestrationExecutor.ExecuteNewEvents(newEvents);
                 if (extendedSessionState.OrchestrationExecutor.IsCompleted)
                 {
                     extendedSessions.Remove(request.InstanceId);
@@ -168,49 +162,39 @@ public static class GrpcOrchestrationRunner
             }
         }
 
-        if (result == null)
+        if (result is null)
         {
-            // DurableTask.Core did not attach the orchestration history since the extended session is still active on its end, but we have since evicted the
-            // session and lost the orchestration history so we cannot replay the orchestration.
             if (!pastEventsIncluded)
             {
                 requiresHistory = true;
             }
             else
             {
-                // Re-construct the orchestration state from the history.
-                // New events must be added using the AddEvent method.
                 OrchestrationRuntimeState runtimeState = new(pastEvents);
-
                 foreach (HistoryEvent newEvent in newEvents)
                 {
                     runtimeState.AddEvent(newEvent);
                 }
 
-                TaskName orchestratorName = new(runtimeState.Name);
-                ParentOrchestrationInstance? parent = runtimeState.ParentInstance is ParentInstance p
-                    ? new(new(p.Name), p.OrchestrationInstance.InstanceId)
-                    : null;
-
-                DurableTaskShimFactory factory = services is null
-                    ? DurableTaskShimFactory.Default
-                    : ActivatorUtilities.GetServiceOrCreateInstance<DurableTaskShimFactory>(services);
-                TaskOrchestration shim = factory.CreateOrchestration(orchestratorName, implementation, properties, parent);
+                DurableTaskWorkerOptions? workerOptions = services?.GetService<IOptions<DurableTaskWorkerOptions>>()?.Value
+                    ?? services?.GetService<DurableTaskWorkerOptions>();
+                ILoggerFactory? loggerFactory = services?.GetService<ILoggerFactory>();
+                IExceptionPropertiesProvider? exceptionPropertiesProvider = services?.GetService<IExceptionPropertiesProvider>();
 
                 TaskOrchestrationExecutor executor = new(
                     runtimeState,
-                    shim,
-                    BehaviorOnContinueAsNew.Carryover,
-                    request.EntityParameters.ToCore(),
-                    ErrorPropagationMode.UseFailureDetails);
+                    implementation,
+                    workerOptions,
+                    loggerFactory,
+                    properties,
+                    exceptionPropertiesProvider);
                 result = executor.Execute();
 
                 if (addToExtendedSessions && !executor.IsCompleted)
                 {
-                    // addToExtendedSessions can only be set to true if extendedSessions is not null
-                    extendedSessions!.Set<ExtendedSessionState>(
+                    extendedSessions!.Set(
                         request.InstanceId,
-                        new(runtimeState, shim, executor),
+                        new ExtendedSessionState(runtimeState, executor),
                         new MemoryCacheEntryOptions { SlidingExpiration = TimeSpan.FromSeconds(extendedSessionIdleTimeoutInSeconds) });
                 }
                 else
@@ -220,13 +204,13 @@ public static class GrpcOrchestrationRunner
             }
         }
 
-        P.OrchestratorResponse response = ProtoUtils.ConstructOrchestratorResponse(
+        P.OrchestratorResponse response = WorkerProtoUtils.ConstructOrchestratorResponse(
             request.InstanceId,
             request.ExecutionId,
             result?.CustomStatus,
             result?.Actions,
-            completionToken: string.Empty, /* doesn't apply */
-            entityConversionState: null,
+            completionToken: string.Empty,
+            lockTracker: null,
             orchestrationActivity: null,
             requiresHistory: requiresHistory);
         byte[] responseBytes = response.ToByteArray();

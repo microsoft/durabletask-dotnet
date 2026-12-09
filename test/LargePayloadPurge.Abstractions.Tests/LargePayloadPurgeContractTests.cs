@@ -129,16 +129,20 @@ public class LargePayloadPurgeContractTests
     {
         // Arrange
         Assembly contract = typeof(IOrchestrationServiceLargePayloadPurgeClient).Assembly;
-        Assembly core = typeof(global::DurableTask.Core.TaskHubClient).Assembly;
+        Assembly abstractions = typeof(TaskFailureDetails).Assembly;
+        Assembly client = typeof(DurableTaskClient).Assembly;
         Assembly blob = typeof(GetLargePayloadTombstonesActivity).Assembly;
 
         // Act
         string?[] contractReferences = contract.GetReferencedAssemblies().Select(name => name.Name).ToArray();
-        string?[] coreReferences = core.GetReferencedAssemblies().Select(name => name.Name).ToArray();
+        string?[] abstractionsReferences = abstractions.GetReferencedAssemblies().Select(name => name.Name).ToArray();
+        string?[] clientReferences = client.GetReferencedAssemblies().Select(name => name.Name).ToArray();
 
         // Assert
         Assert.Contains("Microsoft.DurableTask.Client", contractReferences);
         Assert.DoesNotContain("DurableTask.Core", contractReferences);
+        Assert.DoesNotContain("DurableTask.Core", abstractionsReferences);
+        Assert.DoesNotContain("DurableTask.Core", clientReferences);
         Assert.DoesNotContain("Microsoft.DurableTask.Worker", contractReferences);
         Assert.DoesNotContain("Microsoft.DurableTask.Grpc", contractReferences);
         Assert.DoesNotContain("Microsoft.DurableTask.Extensions.AzureBlobPayloads", contractReferences);
@@ -146,8 +150,6 @@ public class LargePayloadPurgeContractTests
         Assert.DoesNotContain(contractReferences, name => name!.StartsWith("Grpc.", StringComparison.Ordinal));
         Assert.DoesNotContain(contractReferences, name => name!.StartsWith("Microsoft.DurableTask.Worker", StringComparison.Ordinal));
         Assert.Contains(blob.GetReferencedAssemblies(), name => name.Name == contract.GetName().Name);
-        Assert.DoesNotContain(contract.GetName().Name, coreReferences);
-        Assert.DoesNotContain("Microsoft.DurableTask.Client", coreReferences);
     }
 
     static void AssertSignature(string methodName, Type returnType, Type[] parameterTypes, string[] parameterNames)

@@ -41,6 +41,14 @@ public readonly record struct EntityInstanceId
     public string Key { get; }
 
     /// <summary>
+    /// Determines whether the specified instance ID represents an entity instance.
+    /// </summary>
+    /// <param name="instanceId">The instance ID to check.</param>
+    /// <returns><c>true</c> if <paramref name="instanceId"/> starts with <c>@</c>; otherwise, <c>false</c>.</returns>
+    public static bool IsEntityInstance(string? instanceId)
+        => !string.IsNullOrEmpty(instanceId) && instanceId[0] == '@';
+
+    /// <summary>
     /// Constructs a <see cref="EntityInstanceId"/> from a string containing the instance ID.
     /// </summary>
     /// <param name="instanceId">The string representation of the entity ID.</param>

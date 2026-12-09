@@ -6,7 +6,6 @@ using Microsoft.DurableTask.Client.Entities;
 using Microsoft.DurableTask.Entities;
 using Microsoft.Extensions.Logging;
 using static Microsoft.DurableTask.Protobuf.TaskHubSidecarService;
-using DTCore = DurableTask.Core;
 using P = Microsoft.DurableTask.Protobuf;
 
 namespace Microsoft.DurableTask.Client.Grpc;
@@ -218,8 +217,7 @@ class GrpcDurableEntityClient : DurableEntityClient
 
     EntityMetadata ToEntityMetadata(P.EntityMetadata metadata, bool includeState)
     {
-        var coreEntityId = DTCore.Entities.EntityId.FromString(metadata.InstanceId);
-        EntityInstanceId entityId = new(coreEntityId.Name, coreEntityId.Key);
+        EntityInstanceId entityId = EntityInstanceId.FromString(metadata.InstanceId);
         bool hasState = metadata.SerializedState != null;
 
         SerializedData? data = (includeState && hasState) ? new(metadata.SerializedState!, this.dataConverter) : null;
@@ -233,8 +231,7 @@ class GrpcDurableEntityClient : DurableEntityClient
 
     EntityMetadata<T> ToEntityMetadata<T>(P.EntityMetadata metadata, bool includeState)
     {
-        var coreEntityId = DTCore.Entities.EntityId.FromString(metadata.InstanceId);
-        EntityInstanceId entityId = new(coreEntityId.Name, coreEntityId.Key);
+        EntityInstanceId entityId = EntityInstanceId.FromString(metadata.InstanceId);
         DateTimeOffset lastModified = metadata.LastModifiedTime.ToDateTimeOffset();
         bool hasState = metadata.SerializedState != null;
 

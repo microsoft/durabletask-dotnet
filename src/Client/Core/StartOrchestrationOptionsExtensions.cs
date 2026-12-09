@@ -10,9 +10,6 @@ namespace Microsoft.DurableTask.Client;
 /// </summary>
 public static class StartOrchestrationOptionsExtensions
 {
-#pragma warning disable CS0618 // Type or member is obsolete - Cancelled is intentionally included for compatibility with the
-                               // Durable Task Framework
-
     /// <summary>
     /// The list of orchestration statuses that can be deduplicated upon a creation request.
     /// If one of these statuses is included in the request via the <see cref="StartOrchestrationOptions.DedupeStatuses"/>
@@ -23,12 +20,10 @@ public static class StartOrchestrationOptionsExtensions
         OrchestrationRuntimeStatus.Completed,
         OrchestrationRuntimeStatus.Failed,
         OrchestrationRuntimeStatus.Terminated,
-        OrchestrationRuntimeStatus.Canceled,
         OrchestrationRuntimeStatus.Pending,
         OrchestrationRuntimeStatus.Running,
         OrchestrationRuntimeStatus.Suspended,
     ];
-#pragma warning restore CS0618 // Type or member is obsolete
 
     /// <summary>
     /// Creates a new <see cref="StartOrchestrationOptions"/> with the specified deduplication statuses.

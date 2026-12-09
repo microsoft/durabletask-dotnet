@@ -15,7 +15,7 @@ public class DurableTaskFactoryActivityVersioningTests
         IDurableTaskFactory factory = registry.BuildFactory();
 
         // Act
-        bool found = ((IVersionedTaskFactory)factory).TryCreateActivity(
+        bool found = factory.TryCreateActivity(
             new TaskName("InvoiceActivity"),
             new TaskVersion("v2"),
             Mock.Of<IServiceProvider>(),
@@ -35,7 +35,7 @@ public class DurableTaskFactoryActivityVersioningTests
         IDurableTaskFactory factory = registry.BuildFactory();
 
         // Act
-        bool found = ((IVersionedTaskFactory)factory).TryCreateActivity(
+        bool found = factory.TryCreateActivity(
             new TaskName("InvoiceActivity"),
             new TaskVersion("v2"),
             Mock.Of<IServiceProvider>(),
@@ -55,7 +55,7 @@ public class DurableTaskFactoryActivityVersioningTests
         IDurableTaskFactory factory = registry.BuildFactory();
 
         // Act
-        bool found = ((IVersionedTaskFactory)factory).TryCreateActivity(
+        bool found = factory.TryCreateActivity(
             new TaskName("InvoiceActivity"),
             new TaskVersion("v2"),
             Mock.Of<IServiceProvider>(),
@@ -77,7 +77,7 @@ public class DurableTaskFactoryActivityVersioningTests
         IDurableTaskFactory factory = registry.BuildFactory();
 
         // Act
-        bool found = ((IVersionedTaskFactory)factory).TryCreateActivity(
+        bool found = factory.TryCreateActivity(
             new TaskName("InvoiceActivity"),
             new TaskVersion("v1"),
             Mock.Of<IServiceProvider>(),
@@ -119,7 +119,7 @@ public class DurableTaskFactoryActivityVersioningTests
         IDurableTaskFactory factory = registry.BuildFactory();
 
         // Act
-        bool found = ((IVersionedTaskFactory)factory).TryCreateActivity(
+        bool found = factory.TryCreateActivity(
             new TaskName("InvoiceActivity"),
             new TaskVersion("v2"),
             Mock.Of<IServiceProvider>(),

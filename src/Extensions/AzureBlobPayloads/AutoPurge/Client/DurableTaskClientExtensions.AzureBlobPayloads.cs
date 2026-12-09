@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using DurableTask.Core.Exceptions;
 using Microsoft.DurableTask.AzureBlobPayloads;
 using Microsoft.DurableTask.Client.Grpc.Internal;
 

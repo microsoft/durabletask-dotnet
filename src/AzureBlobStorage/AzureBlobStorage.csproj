@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Microsoft.DurableTask.AzureBlobStorage</AssemblyName>
+    <PackageId>Microsoft.DurableTask.AzureBlobStorage</PackageId>
+    <RootNamespace>Microsoft.DurableTask.AzureBlobStorage</RootNamespace>
+    <PackageDescription>Native Azure Blob Storage backend for the Durable Task Framework.</PackageDescription>
+
+    <!-- Suppress CA1848: Use LoggerMessage delegates for high-performance logging scenarios -->
+    <NoWarn>$(NoWarn);CA1848;CA1873</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Azure.Identity" />
+    <PackageReference Include="Azure.Storage.Blobs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Abstractions/Abstractions.csproj" />
+    <ProjectReference Include="../Client/Core/Client.csproj" />
+    <ProjectReference Include="../Worker/Core/Worker.csproj" />
+  </ItemGroup>
+
+</Project>

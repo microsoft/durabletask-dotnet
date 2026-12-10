@@ -83,10 +83,48 @@ public sealed class AzureBlobStorageOptions
     public string ContainerName { get; set; } = "durabletask";
 
     /// <summary>
-    /// Gets or sets the per-instance blob lease duration. Must be a whole number of seconds between 15 and 60.
+    /// Gets or sets the number of fixed partitions for this task hub.
+    /// Defaults to <c>4</c>. Once the task hub is initialized in storage (<c>hub.json</c>),
+    /// this value is immutable and cannot be changed.
+    /// </summary>
+    public int PartitionCount { get; set; } = 4;
+
+    /// <summary>
+    /// Gets or sets an optional stable identifier for this worker process.
+    /// Defaults to a unique GUID per backend instance.
+    /// </summary>
+    public string? WorkerId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the partition blob lease duration. Must be a whole number of seconds between 15 and 60.
     /// Defaults to 15 seconds.
     /// </summary>
     public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Gets or sets the interval at which workers check for unowned, expired, or unbalanced partition leases.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan PartitionRebalanceInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets or sets the base polling interval used to drain partition inbox messages when work is active.
+    /// Defaults to 50 milliseconds.
+    /// </summary>
+    public TimeSpan InboxPollingInterval { get; set; } = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>
+    /// Gets or sets the maximum polling interval used when backing off on an empty inbox.
+    /// Defaults to 5 seconds.
+    /// </summary>
+    public TimeSpan MaxInboxPollingInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets or sets how long an idle waiting orchestration's history stays cached in memory before being
+    /// evicted (timers remain tracked in memory and history is reloaded from Blob Storage when woken).
+    /// Defaults to 30 seconds.
+    /// </summary>
+    public TimeSpan IdleInstanceEvictionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Gets or sets the maximum number of bytes written in a single <c>AppendBlock</c> call.
@@ -94,6 +132,17 @@ public sealed class AzureBlobStorageOptions
     /// Defaults to 4 MiB (4,194,304 bytes).
     /// </summary>
     public int MaxAppendBlockSizeBytes { get; set; } = DefaultMaxAppendBlockSizeBytes;
+
+    /// <summary>
+    /// Gets or sets the maximum allowed history blob size in bytes when downloading an orchestration log into memory.
+    /// Defaults to 64 MiB.
+    /// </summary>
+    public long MaxHistoryBlobSizeBytes { get; set; } = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the Azure Append Blob block limit (50,000 in Azure Storage; configurable internally for tests).
+    /// </summary>
+    internal int MaxAppendBlobBlocks { get; set; } = 50_000;
 
     /// <summary>
     /// Gets or sets the maximum number of orchestrations executed concurrently on this worker.
@@ -191,6 +240,37 @@ public sealed class AzureBlobStorageOptions
             }
         }
 
+        if (this.PartitionCount is < 1 or > 256)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(this.PartitionCount),
+                "PartitionCount must be between 1 and 256.");
+        }
+
+        if (this.WorkerId is not null)
+        {
+            if (string.IsNullOrWhiteSpace(this.WorkerId)
+                || this.WorkerId.Length > 128
+                || this.WorkerId.Contains("..", StringComparison.Ordinal)
+                || this.WorkerId[0] == '.'
+                || this.WorkerId[^1] == '.')
+            {
+                throw new ArgumentException(
+                    "WorkerId must be 1 to 128 ASCII letters, digits, '.', '_', or '-', without leading/trailing '.' or '..'.",
+                    nameof(this.WorkerId));
+            }
+
+            foreach (char c in this.WorkerId)
+            {
+                if (c is not ((>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '.' or '_' or '-'))
+                {
+                    throw new ArgumentException(
+                        "WorkerId must contain only ASCII letters, digits, '.', '_', or '-'.",
+                        nameof(this.WorkerId));
+                }
+            }
+        }
+
         if (this.LeaseDuration.TotalSeconds is < 15 or > 60
             || this.LeaseDuration.Ticks % TimeSpan.TicksPerSecond != 0)
         {
@@ -206,6 +286,12 @@ public sealed class AzureBlobStorageOptions
                 $"MaxAppendBlockSizeBytes must be between 1024 and {DefaultMaxAppendBlockSizeBytes} bytes.");
         }
 
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxHistoryBlobSizeBytes, 64 * 1024L, nameof(this.MaxHistoryBlobSizeBytes));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxAppendBlobBlocks, 6, nameof(this.MaxAppendBlobBlocks));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.PartitionRebalanceInterval, TimeSpan.Zero, nameof(this.PartitionRebalanceInterval));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.InboxPollingInterval, TimeSpan.Zero, nameof(this.InboxPollingInterval));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxInboxPollingInterval, this.InboxPollingInterval, nameof(this.MaxInboxPollingInterval));
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.IdleInstanceEvictionTimeout, TimeSpan.Zero, nameof(this.IdleInstanceEvictionTimeout));
         ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentOrchestrations, 1, nameof(this.MaxConcurrentOrchestrations));
         ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentActivities, 1, nameof(this.MaxConcurrentActivities));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.WaitPollingInterval, TimeSpan.Zero, nameof(this.WaitPollingInterval));

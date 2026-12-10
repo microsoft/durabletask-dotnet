@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 320" width="720" height="320" role="img" aria-label="Azure Blob Storage partitioned backend layout">
+  <title>Azure Blob Storage Partitioned Backend Layout</title>
+  <defs>
+    <style>
+      .canvas { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.5; }
+      .label { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #57606a; letter-spacing: 0.4px; }
+      .heading { font: 700 13.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .sub { font: 400 11px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .mono { font: 600 11.5px Consolas, "Courier New", monospace; fill: #24292f; }
+      .proc { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .storage { fill: #fff8c5; stroke: #bf8700; stroke-width: 1.5; }
+      .card { fill: #ffffff; stroke: #8c959f; stroke-width: 1.25; }
+      .arrow-blue { stroke: #0969da; stroke-width: 2; fill: none; marker-end: url(#arr-b); }
+      .arrow-gray { stroke: #57606a; stroke-width: 1.6; stroke-dasharray: 5 4; fill: none; marker-end: url(#arr-g); }
+      .pill { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .pill-txt { font: 600 10.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+    </style>
+    <marker id="arr-b" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#0969da" />
+    </marker>
+    <marker id="arr-g" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#57606a" />
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="718" height="318" rx="12" class="canvas" />
+
+  <!-- Left: App Process -->
+  <rect x="24" y="20" width="256" height="278" rx="10" class="proc" />
+  <text x="40" y="44" class="label">YOUR WORKER(S) (.NET 10)</text>
+
+  <rect x="40" y="58" width="224" height="68" rx="8" class="card" />
+  <text x="152" y="84" text-anchor="middle" class="heading">Client + Worker</text>
+  <text x="152" y="102" text-anchor="middle" class="sub">Runs local-partition workflows</text>
+  <text x="152" y="117" text-anchor="middle" class="sub">and timers directly in memory</text>
+
+  <rect x="40" y="140" width="224" height="68" rx="8" class="card" />
+  <text x="152" y="165" text-anchor="middle" class="heading">Partition Manager (P = 4)</text>
+  <text x="152" y="183" text-anchor="middle" class="sub">Balances partition leases &amp; epochs</text>
+  <text x="152" y="198" text-anchor="middle" class="sub">Live failover without restart</text>
+
+  <rect x="40" y="222" width="224" height="62" rx="8" class="card" />
+  <text x="152" y="247" text-anchor="middle" class="heading">Idle Eviction + Inbox</text>
+  <text x="152" y="265" text-anchor="middle" class="sub">Evicts idle history; polls inbox/</text>
+
+  <!-- Right: Blob Container -->
+  <rect x="412" y="20" width="284" height="278" rx="10" class="storage" />
+  <text x="428" y="44" class="label">ONE AZURE BLOB CONTAINER</text>
+
+  <rect x="428" y="56" width="252" height="52" rx="8" class="card" />
+  <text x="442" y="76" class="mono">hub.json + partitions/p000..p003</text>
+  <text x="442" y="94" class="sub">Immutable P + partition leases &amp; epochs</text>
+
+  <rect x="428" y="118" width="252" height="56" rx="8" class="card" />
+  <text x="442" y="138" class="mono">instances/&lt;id&gt;.jsonl</text>
+  <text x="442" y="156" class="sub">Append Blob: NDJSON log (ETag fenced)</text>
+
+  <rect x="428" y="184" width="252" height="46" rx="8" class="card" />
+  <text x="442" y="203" class="mono">active/p&lt;NNN&gt;/&lt;id&gt;</text>
+  <text x="442" y="220" class="sub">Partitioned recovery marker</text>
+
+  <rect x="428" y="240" width="252" height="46" rx="8" class="card" />
+  <text x="442" y="259" class="mono">inbox/p&lt;NNN&gt;/&lt;msgId&gt;</text>
+  <text x="442" y="276" class="sub">Cross-worker commands &amp; outbox</text>
+
+  <!-- Arrows -->
+  <line x1="280" y1="82" x2="424" y2="82" class="arrow-gray" />
+  <rect x="292" y="60" width="118" height="20" rx="4" class="pill" />
+  <text x="351" y="74" text-anchor="middle" class="pill-txt">P partition leases</text>
+
+  <line x1="280" y1="146" x2="424" y2="146" class="arrow-blue" />
+  <rect x="292" y="122" width="118" height="20" rx="4" class="pill" />
+  <text x="351" y="136" text-anchor="middle" class="pill-txt">1 ETag append/turn</text>
+
+  <line x1="280" y1="207" x2="424" y2="207" class="arrow-blue" />
+  <rect x="292" y="183" width="118" height="20" rx="4" class="pill" />
+  <text x="351" y="197" text-anchor="middle" class="pill-txt">Create / delete</text>
+
+  <line x1="424" y1="263" x2="280" y2="263" class="arrow-gray" />
+  <rect x="292" y="269" width="118" height="20" rx="4" class="pill" />
+  <text x="351" y="283" text-anchor="middle" class="pill-txt">Backoff inbox poll</text>
+</svg>

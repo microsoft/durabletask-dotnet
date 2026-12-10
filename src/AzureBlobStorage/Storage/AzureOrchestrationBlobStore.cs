@@ -44,53 +44,63 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         await this.containerClient.CreateIfNotExistsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task CreateAppendBlobAsync(
+    public async Task<BlobWriteResult> CreateAppendBlobAsync(
         string blobName,
         IDictionary<string, string> metadata,
-        string? leaseId,
+        string? expectedETag,
         bool ifNoneMatch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? contentType = null)
     {
         AppendBlobClient appendBlob = this.containerClient.GetAppendBlobClient(blobName);
         AppendBlobCreateOptions createOptions = new()
         {
             Metadata = metadata,
+            HttpHeaders = !string.IsNullOrWhiteSpace(contentType)
+                ? new BlobHttpHeaders { ContentType = contentType }
+                : null,
             Conditions = new AppendBlobRequestConditions
             {
-                LeaseId = leaseId,
+                IfMatch = !string.IsNullOrEmpty(expectedETag) ? new ETag(expectedETag) : null,
                 IfNoneMatch = ifNoneMatch ? ETag.All : null,
             },
         };
 
         try
         {
-            await appendBlob.CreateAsync(createOptions, cancellationToken).ConfigureAwait(false);
+            Response<BlobContentInfo> response = await appendBlob.CreateAsync(createOptions, cancellationToken)
+                .ConfigureAwait(false);
+            return new BlobWriteResult(response.Value.ETag.ToString(), ContentLength: 0, CommittedBlockCount: 0);
         }
-        catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobAlreadyExists)
+        catch (RequestFailedException ex) when (
+            ex.ErrorCode == BlobErrorCode.BlobAlreadyExists
+            || (ifNoneMatch && (ex.ErrorCode == BlobErrorCode.ConditionNotMet || ex.Status == 412)))
         {
             throw new BlobAlreadyExistsException($"Blob '{blobName}' already exists.", ex);
         }
         catch (RequestFailedException ex) when (IsLeaseOrConditionError(ex))
         {
-            throw new BlobLeaseFencedException($"Lease or condition check failed creating '{blobName}': {ex.ErrorCode}.", ex);
+            throw new BlobLeaseFencedException($"Fencing check failed creating '{blobName}': {ex.ErrorCode}.", ex);
         }
     }
 
-    public async Task<long> AppendBytesAsync(
+    public async Task<BlobWriteResult> AppendBytesAsync(
         string blobName,
         ReadOnlyMemory<byte> content,
-        string leaseId,
+        string expectedETag,
         long expectedAppendOffset,
         int maxBlockSizeBytes,
         CancellationToken cancellationToken)
     {
         if (content.IsEmpty)
         {
-            return expectedAppendOffset;
+            return new BlobWriteResult(expectedETag, expectedAppendOffset, CommittedBlockCount: 0);
         }
 
         AppendBlobClient appendBlob = this.containerClient.GetAppendBlobClient(blobName);
+        string currentETag = expectedETag;
         long currentOffset = expectedAppendOffset;
+        int committedBlockCount = 0;
         int written = 0;
 
         while (written < content.Length)
@@ -104,14 +114,18 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
             {
                 Conditions = new AppendBlobRequestConditions
                 {
-                    LeaseId = leaseId,
+                    IfMatch = !string.IsNullOrEmpty(currentETag) ? new ETag(currentETag) : null,
                     IfAppendPositionEqual = currentOffset,
                 },
             };
 
             try
             {
-                await appendBlob.AppendBlockAsync(chunkStream, appendOptions, cancellationToken).ConfigureAwait(false);
+                Response<BlobAppendInfo> response = await appendBlob
+                    .AppendBlockAsync(chunkStream, appendOptions, cancellationToken)
+                    .ConfigureAwait(false);
+                currentETag = response.Value.ETag.ToString();
+                committedBlockCount = response.Value.BlobCommittedBlockCount;
             }
             catch (RequestFailedException ex) when (IsLeaseOrConditionError(ex))
             {
@@ -124,23 +138,30 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
             written += chunkLength;
         }
 
-        return currentOffset;
+        return new BlobWriteResult(currentETag, currentOffset, committedBlockCount);
     }
 
-    public async Task SetMetadataAsync(
+    public async Task<string> SetMetadataAsync(
         string blobName,
         IDictionary<string, string> metadata,
         string? leaseId,
+        string? expectedETag,
         CancellationToken cancellationToken)
     {
         BlobClient blob = this.containerClient.GetBlobClient(blobName);
-        BlobRequestConditions? conditions = leaseId is not null
-            ? new BlobRequestConditions { LeaseId = leaseId }
+        BlobRequestConditions? conditions = (!string.IsNullOrEmpty(leaseId) || !string.IsNullOrEmpty(expectedETag))
+            ? new BlobRequestConditions
+            {
+                LeaseId = leaseId,
+                IfMatch = !string.IsNullOrEmpty(expectedETag) ? new ETag(expectedETag) : null,
+            }
             : null;
 
         try
         {
-            await blob.SetMetadataAsync(metadata, conditions, cancellationToken).ConfigureAwait(false);
+            Response<BlobInfo> response = await blob.SetMetadataAsync(metadata, conditions, cancellationToken)
+                .ConfigureAwait(false);
+            return response.Value.ETag.ToString();
         }
         catch (RequestFailedException ex) when (IsLeaseOrConditionError(ex))
         {
@@ -148,17 +169,62 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         }
     }
 
-    public async Task<BlobDownloadData?> DownloadAsync(string blobName, CancellationToken cancellationToken)
+    public async Task<BlobDownloadData?> DownloadAsync(
+        string blobName,
+        long? maxBytes,
+        CancellationToken cancellationToken)
     {
         BlobClient blob = this.containerClient.GetBlobClient(blobName);
         try
         {
-            Response<BlobDownloadResult> response = await blob.DownloadContentAsync(cancellationToken).ConfigureAwait(false);
-            ReadOnlyMemory<byte> content = response.Value.Content.ToMemory();
+            // Single GET via DownloadStreamingAsync avoids an extra HEAD round-trip and enforces maxBytes
+            // atomically during stream copy with no HEAD/GET TOCTOU window.
+            Response<BlobDownloadStreamingResult> response = await blob
+                .DownloadStreamingAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            using BlobDownloadStreamingResult streaming = response.Value;
+            BlobDownloadDetails details = streaming.Details;
+
+            if (maxBytes is { } headerLimit && details.ContentLength > headerLimit)
+            {
+                throw new InvalidDataException(
+                    $"Blob '{blobName}' size ({details.ContentLength} bytes) exceeds MaxHistoryBlobSizeBytes ({headerLimit} bytes).");
+            }
+
+            int initialCapacity = details.ContentLength is > 0 and <= int.MaxValue
+                ? (int)Math.Min(details.ContentLength, maxBytes ?? details.ContentLength)
+                : 4096;
+
+            using MemoryStream buffer = new(initialCapacity);
+            byte[] chunk = new byte[81920];
+            long totalRead = 0;
+
+            while (true)
+            {
+                int read = await streaming.Content.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+                if (maxBytes is { } streamLimit && totalRead > streamLimit)
+                {
+                    throw new InvalidDataException(
+                        $"Blob '{blobName}' size exceeded MaxHistoryBlobSizeBytes ({streamLimit} bytes).");
+                }
+
+                buffer.Write(chunk, 0, read);
+            }
+
+            byte[] bytes = buffer.ToArray();
             return new BlobDownloadData(
-                content,
-                response.Value.Details.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase),
-                content.Length);
+                bytes,
+                details.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase),
+                bytes.Length,
+                details.ETag.ToString(),
+                details.BlobCommittedBlockCount);
         }
         catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobNotFound)
         {
@@ -175,7 +241,9 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
                 .ConfigureAwait(false);
             return new BlobPropertiesData(
                 response.Value.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase),
-                response.Value.ContentLength);
+                response.Value.ContentLength,
+                response.Value.ETag.ToString(),
+                response.Value.BlobCommittedBlockCount);
         }
         catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobNotFound)
         {
@@ -183,10 +251,11 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         }
     }
 
-    public async Task UploadBlockBlobAsync(
+    public async Task<string> UploadBlockBlobAsync(
         string blobName,
         ReadOnlyMemory<byte> content,
         IDictionary<string, string>? metadata,
+        bool ifNoneMatch,
         CancellationToken cancellationToken)
     {
         BlockBlobClient blockBlob = this.containerClient.GetBlockBlobClient(blobName);
@@ -194,19 +263,40 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         BlobUploadOptions uploadOptions = new()
         {
             Metadata = metadata,
+            Conditions = ifNoneMatch ? new BlobRequestConditions { IfNoneMatch = ETag.All } : null,
         };
 
-        await blockBlob.UploadAsync(stream, uploadOptions, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Response<BlobContentInfo> response = await blockBlob.UploadAsync(stream, uploadOptions, cancellationToken)
+                .ConfigureAwait(false);
+            return response.Value.ETag.ToString();
+        }
+        catch (RequestFailedException ex) when (
+            ex.ErrorCode == BlobErrorCode.BlobAlreadyExists
+            || (ifNoneMatch && (ex.ErrorCode == BlobErrorCode.ConditionNotMet || ex.Status == 412)))
+        {
+            throw new BlobAlreadyExistsException($"Blob '{blobName}' already exists.", ex);
+        }
+        catch (RequestFailedException ex) when (IsLeaseOrConditionError(ex))
+        {
+            throw new BlobLeaseFencedException($"Fencing check failed uploading '{blobName}': {ex.ErrorCode}.", ex);
+        }
     }
 
     public async Task<bool> DeleteBlobIfExistsAsync(
         string blobName,
         string? leaseId,
+        string? expectedETag,
         CancellationToken cancellationToken)
     {
         BlobClient blob = this.containerClient.GetBlobClient(blobName);
-        BlobRequestConditions? conditions = leaseId is not null
-            ? new BlobRequestConditions { LeaseId = leaseId }
+        BlobRequestConditions? conditions = (!string.IsNullOrEmpty(leaseId) || !string.IsNullOrEmpty(expectedETag))
+            ? new BlobRequestConditions
+            {
+                LeaseId = leaseId,
+                IfMatch = !string.IsNullOrEmpty(expectedETag) ? new ETag(expectedETag) : null,
+            }
             : null;
 
         try
@@ -240,8 +330,40 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
             IReadOnlyDictionary<string, string> metadata = item.Metadata is { Count: > 0 }
                 ? item.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            yield return new BlobListItemData(item.Name, metadata);
+            bool isLeased = item.Properties?.LeaseStatus == LeaseStatus.Locked;
+            yield return new BlobListItemData(item.Name, metadata, isLeased);
         }
+    }
+
+    public async Task<BlobListPageData> ListBlobsPageAsync(
+        string prefix,
+        bool includeMetadata,
+        string? continuationToken,
+        int? pageSizeHint,
+        CancellationToken cancellationToken)
+    {
+        BlobTraits traits = includeMetadata ? BlobTraits.Metadata : BlobTraits.None;
+        IAsyncEnumerable<Azure.Page<BlobItem>> pages = this.containerClient
+            .GetBlobsAsync(traits: traits, states: BlobStates.None, prefix: prefix, cancellationToken: cancellationToken)
+            .AsPages(continuationToken, pageSizeHint);
+
+        await foreach (Azure.Page<BlobItem> page in pages.ConfigureAwait(false))
+        {
+            List<BlobListItemData> items = new(page.Values.Count);
+            foreach (BlobItem item in page.Values)
+            {
+                IReadOnlyDictionary<string, string> metadata = item.Metadata is { Count: > 0 }
+                    ? item.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                bool isLeased = item.Properties?.LeaseStatus == LeaseStatus.Locked;
+                items.Add(new BlobListItemData(item.Name, metadata, isLeased));
+            }
+
+            string? nextToken = string.IsNullOrEmpty(page.ContinuationToken) ? null : page.ContinuationToken;
+            return new BlobListPageData(items, nextToken);
+        }
+
+        return new BlobListPageData([], ContinuationToken: null);
     }
 
     public async Task<string?> TryAcquireLeaseAsync(
@@ -317,6 +439,8 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
             || ex.ErrorCode == BlobErrorCode.LeaseNotPresentWithBlobOperation
             || ex.ErrorCode == BlobErrorCode.LeaseNotPresentWithLeaseOperation
             || ex.ErrorCode == BlobErrorCode.LeaseAlreadyPresent
+            || ex.ErrorCode == BlobErrorCode.LeaseIsBrokenAndCannotBeRenewed
+            || ex.ErrorCode == BlobErrorCode.LeaseIsBreakingAndCannotBeChanged
             || ex.ErrorCode == BlobErrorCode.AppendPositionConditionNotMet
             || ex.ErrorCode == BlobErrorCode.ConditionNotMet
             || ex.Status == 412;

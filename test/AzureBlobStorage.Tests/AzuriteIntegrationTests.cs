@@ -130,6 +130,11 @@ public class AzuriteIntegrationTests
                 Assert.Equal("azurite", completed.Tags["env"]);
                 Assert.Single(listed);
                 Assert.Equal(instanceId, listed[0].InstanceId);
+
+                BlobContainerClient verifyContainer = new(AzuriteConnectionString, containerName, AzuriteClientOptions);
+                BlobClient instanceBlob = verifyContainer.GetBlobClient("instances/az-chain-1.jsonl");
+                Azure.Response<Azure.Storage.Blobs.Models.BlobProperties> blobProps = await instanceBlob.GetPropertiesAsync();
+                Assert.Equal("application/x-ndjson", blobProps.Value.ContentType);
             }
             finally
             {
@@ -247,41 +252,45 @@ public class AzuriteIntegrationTests
             await store.EnsureContainerExistsAsync(CancellationToken.None);
 
             string blobName = BlobNaming.InstanceBlobName("lease-fence-1");
-            await store.CreateAppendBlobAsync(
+            BlobWriteResult created = await store.CreateAppendBlobAsync(
                 blobName,
                 new Dictionary<string, string> { ["status"] = "Running" },
-                leaseId: null,
+                expectedETag: null,
                 ifNoneMatch: true,
                 CancellationToken.None);
 
-            string? leaseId = await store.TryAcquireLeaseAsync(blobName, TimeSpan.FromSeconds(15), null, CancellationToken.None);
-            Assert.NotNull(leaseId);
-
-            // Second acquire must return null while lease is active.
-            string? contested = await store.TryAcquireLeaseAsync(blobName, TimeSpan.FromSeconds(15), null, CancellationToken.None);
-            Assert.Null(contested);
-
-            // Wrong lease ID must be fenced.
+            // Wrong ETag must be fenced.
             byte[] payload = "hello\n"u8.ToArray();
             await Assert.ThrowsAsync<BlobLeaseFencedException>(() =>
-                store.AppendBytesAsync(blobName, payload, Guid.NewGuid().ToString("D"), 0, 4096, CancellationToken.None));
+                store.AppendBytesAsync(blobName, payload, "\"0xDEADBEEF\"", 0, 4096, CancellationToken.None));
 
-            // Correct lease + offset 0 succeeds.
-            long nextOffset = await store.AppendBytesAsync(blobName, payload, leaseId!, 0, 4096, CancellationToken.None);
-            Assert.Equal(payload.Length, nextOffset);
+            // Correct ETag + offset 0 succeeds.
+            BlobWriteResult appended = await store.AppendBytesAsync(blobName, payload, created.ETag, 0, 4096, CancellationToken.None);
+            Assert.Equal(payload.Length, appended.ContentLength);
+            Assert.Equal(1, appended.CommittedBlockCount);
 
-            // Stale append offset (0 instead of nextOffset) must be fenced by IfAppendPositionEqual.
+            // Stale ETag or stale append offset must be fenced.
             await Assert.ThrowsAsync<BlobLeaseFencedException>(() =>
-                store.AppendBytesAsync(blobName, payload, leaseId!, 0, 4096, CancellationToken.None));
+                store.AppendBytesAsync(blobName, payload, created.ETag, appended.ContentLength, 4096, CancellationToken.None));
+            await Assert.ThrowsAsync<BlobLeaseFencedException>(() =>
+                store.AppendBytesAsync(blobName, payload, appended.ETag, 0, 4096, CancellationToken.None));
 
-            // Renew and release succeed cleanly.
-            Assert.True(await store.RenewLeaseAsync(blobName, leaseId!, CancellationToken.None));
-            await store.ReleaseLeaseAsync(blobName, leaseId!, CancellationToken.None);
-
-            // After release, another holder can acquire immediately.
-            string? nextHolder = await store.TryAcquireLeaseAsync(blobName, TimeSpan.FromSeconds(15), null, CancellationToken.None);
+            // Partition blob lease acquire/renew/release work cleanly.
+            string partBlob = BlobNaming.PartitionBlobName(0);
+            await store.UploadBlockBlobAsync(partBlob, ReadOnlyMemory<byte>.Empty, null, ifNoneMatch: true, CancellationToken.None);
+            string? leaseId = await store.TryAcquireLeaseAsync(partBlob, TimeSpan.FromSeconds(15), null, CancellationToken.None);
+            Assert.NotNull(leaseId);
+            Assert.Null(await store.TryAcquireLeaseAsync(partBlob, TimeSpan.FromSeconds(15), null, CancellationToken.None));
+            Assert.True(await store.RenewLeaseAsync(partBlob, leaseId!, CancellationToken.None));
+            await store.ReleaseLeaseAsync(partBlob, leaseId!, CancellationToken.None);
+            string? nextHolder = await store.TryAcquireLeaseAsync(partBlob, TimeSpan.FromSeconds(15), null, CancellationToken.None);
             Assert.NotNull(nextHolder);
-            await store.ReleaseLeaseAsync(blobName, nextHolder!, CancellationToken.None);
+            await store.ReleaseLeaseAsync(partBlob, nextHolder!, CancellationToken.None);
+
+            // R08 regression test: conditional create (ifNoneMatch: true) on an existing blob MUST throw
+            // BlobAlreadyExistsException (not BlobLeaseFencedException on HTTP 412 ConditionNotMet).
+            await Assert.ThrowsAsync<BlobAlreadyExistsException>(() =>
+                store.UploadBlockBlobAsync(partBlob, ReadOnlyMemory<byte>.Empty, null, ifNoneMatch: true, CancellationToken.None));
         }
         finally
         {

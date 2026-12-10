@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" width="720" height="300" role="img" aria-label="Estimated Azure Storage transaction cost per 10,000 orchestrations across Hello Cities, Fan-Out 10x, and Fan-Out 100x">
+  <title>Estimated Azure Storage Transaction Cost (USD per 10,000 Orchestrations)</title>
+  <defs>
+    <style>
+      .canvas { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.5; }
+      .title { font: 700 13.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .subtitle { font: 400 11.5px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .group { font: 600 11.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val-muted { font: 400 11px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .legend { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .bar-v2 { fill: #0969da; }
+      .bar-dtfx { fill: #bc4c00; }
+      .axis { stroke: #d0d7de; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="718" height="298" rx="12" class="canvas" />
+
+  <text x="28" y="30" class="title">Estimated Azure Storage Cost (USD per 10,000 Orchestrations)</text>
+  <text x="28" y="47" class="subtitle">Standard GPv2 Hot LRS transaction rates · Lower is better</text>
+
+  <!-- Legend -->
+  <rect x="28" y="59" width="12" height="12" rx="2" class="bar-v2" />
+  <text x="46" y="69" class="legend">AzureBlobStorage (v2)</text>
+  <rect x="200" y="59" width="12" height="12" rx="2" class="bar-dtfx" />
+  <text x="218" y="69" class="legend">DTFx AzureStorage (v2.9.1)</text>
+
+  <line x1="176" y1="84" x2="176" y2="278" class="axis" />
+
+  <!-- Hello Cities -->
+  <text x="166" y="114" text-anchor="end" class="group">Hello Cities</text>
+  <text x="166" y="129" text-anchor="end" class="val-muted">5 sequential</text>
+  <rect x="176" y="96" width="175" height="19" rx="4" class="bar-v2" />
+  <text x="357" y="110" class="val">$0.204  (6.0 HTTP/orch)</text>
+  <rect x="176" y="119" width="179" height="19" rx="4" class="bar-dtfx" />
+  <text x="361" y="133" class="val-muted">$0.208  (69 HTTP/orch)</text>
+
+  <!-- Fan-Out 10x -->
+  <text x="166" y="179" text-anchor="end" class="group">Fan-Out 10×</text>
+  <text x="166" y="194" text-anchor="end" class="val-muted">10 concurrent</text>
+  <rect x="176" y="161" width="175" height="19" rx="4" class="bar-v2" />
+  <text x="357" y="175" class="val">$0.204  (6.0 HTTP/orch · 22% cheaper)</text>
+  <rect x="176" y="184" width="224" height="19" rx="4" class="bar-dtfx" />
+  <text x="406" y="198" class="val-muted">$0.261  (82 HTTP/orch)</text>
+
+  <!-- Fan-Out 100x -->
+  <text x="166" y="244" text-anchor="end" class="group">Fan-Out 100×</text>
+  <text x="166" y="259" text-anchor="end" class="val-muted">100 concurrent</text>
+  <rect x="176" y="226" width="174" height="19" rx="4" class="bar-v2" />
+  <text x="356" y="240" class="val">$0.202  (6.0 HTTP/orch · flat scaling)</text>
+  <text x="176" y="261" class="val-muted">DTFx 100-way omitted (no saved JSON artifact)</text>
+</svg>

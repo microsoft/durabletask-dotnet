@@ -1,0 +1,10 @@
+<Project>
+  <!-- Keep the benchmark project isolated from the SDK's strong-name signing and central package list
+       so Microsoft.Azure.DurableTask.Core is never reintroduced into the v2 SDK dependency graph. -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+</Project>

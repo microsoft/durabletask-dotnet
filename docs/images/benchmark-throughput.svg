@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 275" width="720" height="275" role="img" aria-label="Throughput and median latency comparison between Azure Blob Storage v2 and DTFx Azure Storage">
+  <title>Throughput and Median Latency (1,000 Instances, Median of 5 Runs)</title>
+  <defs>
+    <style>
+      .canvas { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.5; }
+      .title { font: 700 13.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .subtitle { font: 600 11.5px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .group { font: 600 11.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val-muted { font: 400 11px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .legend { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .bar-v2 { fill: #0969da; }
+      .bar-dtfx { fill: #bc4c00; }
+      .divider { stroke: #e5e9ee; stroke-width: 1.5; }
+      .axis { stroke: #d0d7de; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="718" height="273" rx="12" class="canvas" />
+
+  <!-- Legend -->
+  <rect x="28" y="18" width="12" height="12" rx="2" class="bar-v2" />
+  <text x="46" y="28" class="legend">AzureBlobStorage (v2)</text>
+  <rect x="200" y="18" width="12" height="12" rx="2" class="bar-dtfx" />
+  <text x="218" y="28" class="legend">DTFx AzureStorage (v2.9.1)</text>
+  <text x="692" y="28" text-anchor="end" class="val-muted">1,000 instances/run · median of 5 runs</text>
+
+  <line x1="360" y1="46" x2="360" y2="255" class="divider" />
+
+  <!-- Left panel: Throughput -->
+  <text x="28" y="64" class="title">Throughput (orch/sec)</text>
+  <text x="28" y="80" class="subtitle">Higher is better</text>
+  <line x1="28" y1="92" x2="28" y2="246" class="axis" />
+
+  <text x="28" y="110" class="group">Hello Cities (5 sequential)</text>
+  <rect x="28" y="118" width="196" height="20" rx="4" class="bar-v2" />
+  <text x="230" y="132" class="val">135.2 orch/s (5.9×)</text>
+  <rect x="28" y="142" width="34" height="20" rx="4" class="bar-dtfx" />
+  <text x="68" y="156" class="val-muted">23.1 orch/s</text>
+
+  <text x="28" y="188" class="group">Fan-Out 10× (10 concurrent)</text>
+  <rect x="28" y="196" width="165" height="20" rx="4" class="bar-v2" />
+  <text x="199" y="210" class="val">113.5 orch/s (14.8×)</text>
+  <rect x="28" y="220" width="11" height="20" rx="4" class="bar-dtfx" />
+  <text x="45" y="234" class="val-muted">7.7 orch/s</text>
+
+  <!-- Right panel: Latency p50 -->
+  <text x="384" y="64" class="title">Median Latency p50 (ms)</text>
+  <text x="384" y="80" class="subtitle">Lower is better</text>
+  <line x1="384" y1="92" x2="384" y2="246" class="axis" />
+
+  <text x="384" y="110" class="group">Hello Cities (5 sequential)</text>
+  <rect x="384" y="118" width="12" height="20" rx="4" class="bar-v2" />
+  <text x="402" y="132" class="val">463 ms (5.1× lower)</text>
+  <rect x="384" y="142" width="59" height="20" rx="4" class="bar-dtfx" />
+  <text x="449" y="156" class="val-muted">2,380 ms</text>
+
+  <text x="384" y="188" class="group">Fan-Out 10× (10 concurrent)</text>
+  <rect x="384" y="196" width="12" height="20" rx="4" class="bar-v2" />
+  <text x="402" y="210" class="val">496 ms (16.2× lower)</text>
+  <rect x="384" y="220" width="200" height="20" rx="4" class="bar-dtfx" />
+  <text x="590" y="234" class="val-muted">8,021 ms</text>
+</svg>

@@ -1,0 +1,6 @@
+<Project>
+  <!-- Keep benchmark-only DTFx packages separate from the v2 SDK's root Directory.Packages.props. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+</Project>

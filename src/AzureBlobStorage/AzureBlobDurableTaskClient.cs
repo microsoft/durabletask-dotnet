@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using System.Globalization;
+using Microsoft.DurableTask.AzureBlobStorage.Storage;
 using Microsoft.DurableTask.Client;
 using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
@@ -68,7 +68,8 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
             throw new ArgumentNullException(nameof(orchestratorName));
         }
 
-        string instanceId = options?.InstanceId ?? Guid.NewGuid().ToString("N");
+        string instanceId = options?.InstanceId ?? this.backend.GenerateLocalInstanceId();
+        BlobNaming.ValidateInstanceId(instanceId);
         if (EntityInstanceId.IsEntityInstance(instanceId))
         {
             throw new ArgumentException("Instance IDs starting with '@' are reserved for entities.", nameof(options));
@@ -171,40 +172,16 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         int defaultPageSize = filter?.PageSize is > 0 ? filter.PageSize : OrchestrationQuery.DefaultPageSize;
         string? initialToken = filter?.ContinuationToken;
 
-        return Pageable.Create(async (continuation, pageSizeHint, cancellation) =>
+        return Pageable.Create((continuation, pageSizeHint, cancellation) =>
         {
-            IReadOnlyList<OrchestrationMetadata> all = await this.backend
-                .QueryInstancesCoreAsync(filter, this.options.DataConverter, cancellation)
-                .ConfigureAwait(false);
-
             int pageSize = pageSizeHint is > 0 ? pageSizeHint.Value : defaultPageSize;
             string? effectiveToken = continuation ?? initialToken;
-            int offset = 0;
-            if (!string.IsNullOrEmpty(effectiveToken)
-                && int.TryParse(effectiveToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedOffset)
-                && parsedOffset > 0)
-            {
-                offset = parsedOffset;
-            }
-
-            if (offset >= all.Count)
-            {
-                return new Page<OrchestrationMetadata>([]);
-            }
-
-            int take = Math.Min(pageSize, all.Count - offset);
-            List<OrchestrationMetadata> pageItems = new(take);
-            for (int i = 0; i < take; i++)
-            {
-                pageItems.Add(all[offset + i]);
-            }
-
-            int nextOffset = offset + take;
-            string? nextToken = nextOffset < all.Count
-                ? nextOffset.ToString(CultureInfo.InvariantCulture)
-                : null;
-
-            return new Page<OrchestrationMetadata>(pageItems, nextToken);
+            return this.backend.QueryInstancesPageCoreAsync(
+                filter,
+                effectiveToken,
+                pageSize,
+                this.options.DataConverter,
+                cancellation);
         });
     }
 

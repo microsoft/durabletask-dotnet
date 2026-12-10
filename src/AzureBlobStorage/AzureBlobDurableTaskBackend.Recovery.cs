@@ -13,36 +13,52 @@ public sealed partial class AzureBlobDurableTaskBackend
 {
     const string FireAndForgetTag = "orchestration:fire-and-forget";
 
-    async Task RecoverActiveInstancesAsync(CancellationToken cancellationToken)
+    async Task RecoverPartitionInstancesAsync(OwnedPartitionState partition, CancellationToken cancellationToken)
     {
-        List<string> activeInstanceIds = [];
+        string partitionActivePrefix = BlobNaming.PartitionActivePrefix(partition.PartitionId);
+        // Group per-execution markers by instanceId so multiple generations for one instance are reconciled together.
+        Dictionary<string, List<(string BlobName, string ExecutionId)>> markersByInstance = new(StringComparer.Ordinal);
+
         await foreach (BlobListItemData item in this.store
-            .ListBlobsAsync(BlobNaming.ActivePrefix, includeMetadata: false, cancellationToken)
+            .ListBlobsAsync(partitionActivePrefix, includeMetadata: false, cancellationToken)
             .ConfigureAwait(false))
         {
-            string instanceId = BlobNaming.DecodeInstanceIdFromBlobName(item.Name, BlobNaming.ActivePrefix);
-            if (!string.IsNullOrEmpty(instanceId))
+            if (BlobNaming.TryParseActiveMarkerPath(item.Name, partition.PartitionId, out string instanceId, out string execId))
             {
-                activeInstanceIds.Add(instanceId);
+                if (!markersByInstance.TryGetValue(instanceId, out var list))
+                {
+                    list = [];
+                    markersByInstance[instanceId] = list;
+                }
+
+                list.Add((item.Name, execId));
             }
         }
 
-        if (activeInstanceIds.Count == 0)
+        if (markersByInstance.Count == 0)
         {
             return;
         }
 
         this.logger.LogInformation(
-            "Found {Count} active orchestration marker(s) in container '{Container}' for startup recovery.",
-            activeInstanceIds.Count,
+            "Found {Count} active orchestration instance(s) in partition {PartitionId} (epoch {Epoch}) of container '{Container}'.",
+            markersByInstance.Count,
+            partition.PartitionId,
+            partition.Epoch,
             this.options.ContainerName);
 
-        foreach (string instanceId in activeInstanceIds)
+        foreach (KeyValuePair<string, List<(string BlobName, string ExecutionId)>> pair in markersByInstance)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (partition.IsFenced)
+            {
+                return;
+            }
+
             try
             {
-                await this.RecoverSingleInstanceAsync(instanceId, cancellationToken).ConfigureAwait(false);
+                await this.RecoverSingleInstanceInPartitionAsync(partition, pair.Key, pair.Value, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -50,11 +66,17 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
             catch (Exception ex)
             {
-                this.logger.LogError(ex, "Error recovering orchestration instance '{InstanceId}'. Scheduling retry.", instanceId);
-                this.pendingRecoveryRetries[instanceId] = 0;
+                this.logger.LogError(
+                    ex,
+                    "Error recovering orchestration instance '{InstanceId}' in partition {PartitionId}. Scheduling retry.",
+                    pair.Key,
+                    partition.PartitionId);
+                this.ScheduleRecoveryRetry(pair.Key, isErrorFailure: true);
             }
         }
     }
+
+    const int MaxPermanentRecoveryErrors = 5;
 
     async Task RunRecoveryRetryLoopAsync(CancellationToken stoppingToken)
     {
@@ -70,26 +92,53 @@ public sealed partial class AzureBlobDurableTaskBackend
                 return;
             }
 
-            if (this.pendingRecoveryRetries.IsEmpty)
-            {
-                continue;
-            }
-
-            foreach (string instanceId in this.pendingRecoveryRetries.Keys.ToArray())
+            // T01 & U11: Retry any still-undelivered outbox messages on active instances through their serialized loop.
+            foreach (KeyValuePair<string, ActiveInstanceState> activePair in this.activeInstances.ToArray())
             {
                 if (stoppingToken.IsCancellationRequested)
                 {
                     return;
                 }
 
+                ActiveInstanceState activeState = activePair.Value;
+                if (!activeState.IsFenced && !activeState.UndeliveredOutbox.IsEmpty)
+                {
+                    this.TriggerOutboxDeliveryLoop(activeState);
+                }
+            }
+
+            if (this.pendingRecoveryRetries.IsEmpty)
+            {
+                continue;
+            }
+
+            DateTimeOffset now = this.UtcNow();
+            foreach (KeyValuePair<string, RecoveryRetryEntry> pair in this.pendingRecoveryRetries.ToArray())
+            {
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                string instanceId = pair.Key;
+                RecoveryRetryEntry entry = pair.Value;
+                if (entry.NextAttemptAt > now)
+                {
+                    continue;
+                }
+
+                int partId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
+                if (!this.TryGetOwnedReadyPartition(partId, out OwnedPartitionState partition))
+                {
+                    this.pendingRecoveryRetries.TryRemove(instanceId, out _);
+                    continue;
+                }
+
                 try
                 {
-                    bool resolved = await this.RecoverSingleInstanceAsync(instanceId, stoppingToken)
+                    await this.RecoverSingleInstanceInPartitionAsync(partition, instanceId, knownMarkers: null, stoppingToken)
                         .ConfigureAwait(false);
-                    if (resolved)
-                    {
-                        this.pendingRecoveryRetries.TryRemove(instanceId, out _);
-                    }
+                    this.pendingRecoveryRetries.TryRemove(instanceId, out _);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -97,21 +146,89 @@ public sealed partial class AzureBlobDurableTaskBackend
                 }
                 catch (Exception ex)
                 {
-                    this.logger.LogDebug(
-                        ex,
-                        "Retry recovery failed for orchestration instance '{InstanceId}'; will retry.",
-                        instanceId);
+                    // R13: Stop retrying only on permanent data-corruption errors; transient storage outages
+                    // retry indefinitely with capped exponential backoff so healthy workflows are never abandoned.
+                    bool isPermanentFormatError = ex is InvalidDataException or System.Text.Json.JsonException;
+                    if (isPermanentFormatError && entry.ConsecutiveErrors + 1 >= MaxPermanentRecoveryErrors)
+                    {
+                        this.pendingRecoveryRetries.TryRemove(instanceId, out _);
+                        this.logger.LogError(
+                            ex,
+                            "Stopping recovery retries for corrupt orchestration instance '{InstanceId}' after {Count} consecutive format errors.",
+                            instanceId,
+                            MaxPermanentRecoveryErrors);
+                    }
+                    else
+                    {
+                        this.ScheduleRecoveryRetry(instanceId, isErrorFailure: true);
+                        this.logger.LogWarning(
+                            ex,
+                            "Retry recovery failed for orchestration instance '{InstanceId}' (attempt {Attempt}); backing off.",
+                            instanceId,
+                            entry.ConsecutiveErrors + 1);
+                    }
                 }
             }
         }
     }
 
+    internal Task<bool> RecoverSingleInstanceInPartitionAsync(
+        OwnedPartitionState partition,
+        string instanceId,
+        CancellationToken cancellationToken)
+        => this.RecoverSingleInstanceInPartitionAsync(partition, instanceId, knownMarkers: null, cancellationToken);
+
     /// <summary>
-    /// Attempts to acquire the per-instance lease and recover a single orchestration instance from its append blob
-    /// and <c>active/{id}</c> marker. Returns <c>true</c> if the instance was recovered or no longer needs recovery,
-    /// or <c>false</c> if the blob is currently leased by another process (rolling restart) and should be retried.
+    /// Recovers a single orchestration instance inside an owned partition, single-flighted per instance ID (T04),
+    /// checking monotonic epoch ordering (R05), bumping the blob's ETag to fence any stale zombie owner, healing
+    /// truncated multi-chunk tails, re-delivering unacknowledged outbox messages idempotently (T01), and re-arming
+    /// activities/timers.
     /// </summary>
-    internal async Task<bool> RecoverSingleInstanceAsync(string instanceId, CancellationToken cancellationToken)
+    internal async Task<bool> RecoverSingleInstanceInPartitionAsync(
+        OwnedPartitionState partition,
+        string instanceId,
+        IReadOnlyList<(string BlobName, string ExecutionId)>? knownMarkers,
+        CancellationToken cancellationToken)
+    {
+        if (this.activeInstances.ContainsKey(instanceId))
+        {
+            return true;
+        }
+
+        // T04: Single-flight concurrent recovery per instance ID so two callers never double-bump ETags or spawn shadow states.
+        TaskCompletionSource<bool> leaderTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> existingOrLeader = this.inFlightRecoveries.GetOrAdd(instanceId, leaderTcs.Task);
+        if (!ReferenceEquals(existingOrLeader, leaderTcs.Task))
+        {
+            return await existingOrLeader.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            bool recovered = await this.RecoverSingleInstanceInPartitionCoreAsync(
+                partition,
+                instanceId,
+                knownMarkers,
+                cancellationToken).ConfigureAwait(false);
+            leaderTcs.TrySetResult(recovered);
+            return recovered;
+        }
+        catch (Exception ex)
+        {
+            leaderTcs.TrySetException(ex);
+            throw;
+        }
+        finally
+        {
+            this.inFlightRecoveries.TryRemove(new KeyValuePair<string, Task<bool>>(instanceId, leaderTcs.Task));
+        }
+    }
+
+    async Task<bool> RecoverSingleInstanceInPartitionCoreAsync(
+        OwnedPartitionState partition,
+        string instanceId,
+        IReadOnlyList<(string BlobName, string ExecutionId)>? knownMarkers,
+        CancellationToken cancellationToken)
     {
         if (this.activeInstances.ContainsKey(instanceId))
         {
@@ -119,362 +236,502 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         WorkerRuntimeContext? runtime = Volatile.Read(ref this.workerContext);
-        if (runtime is null)
+        if (runtime is null || partition.IsFenced || this.UtcNow() >= partition.LeaseExpiresAtUtc)
         {
             return false;
         }
 
-        string instanceBlobName = BlobNaming.InstanceBlobName(instanceId);
-        string activeBlobName = BlobNaming.ActiveBlobName(instanceId);
+        string instanceBlobName = this.GetInstanceBlobName(instanceId);
 
-        string? leaseId = await this.store
-            .TryAcquireLeaseAsync(instanceBlobName, this.options.LeaseDuration, proposedLeaseId: null, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (leaseId is null)
+        // Discover active markers for this instance if caller did not pass them.
+        List<(string BlobName, string ExecutionId)> markers;
+        if (knownMarkers is not null)
         {
-            BlobPropertiesData? props = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
-                .ConfigureAwait(false);
-            if (props is null)
+            markers = [.. knownMarkers];
+        }
+        else
+        {
+            markers = [];
+            string instanceMarkerPrefix = $"{BlobNaming.PartitionActivePrefix(partition.PartitionId)}{BlobNaming.EncodeInstanceId(instanceId)}/";
+            await foreach (BlobListItemData item in this.store
+                .ListBlobsAsync(instanceMarkerPrefix, includeMetadata: false, cancellationToken)
+                .ConfigureAwait(false))
             {
-                // Orphan active marker whose instance blob no longer exists.
-                await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, cancellationToken)
-                    .ConfigureAwait(false);
-                return true;
+                if (BlobNaming.TryParseActiveMarkerPath(item.Name, partition.PartitionId, out _, out string execId))
+                {
+                    markers.Add((item.Name, execId));
+                }
             }
-
-            // Still leased by another process (for example, old replica during a rolling restart).
-            this.pendingRecoveryRetries[instanceId] = 0;
-            return false;
         }
 
-        bool leaseTransferred = false;
-        try
+        // Fence any zombie old owner by downloading the latest blob, verifying epoch monotonicity (R05),
+        // and bumping its ETag with our partition epoch.
+        BlobDownloadData? instanceBlob;
+        string fencedETag;
+        while (true)
         {
-            Task<BlobDownloadData?> instanceDownloadTask = this.store.DownloadAsync(instanceBlobName, cancellationToken);
-            Task<BlobDownloadData?> activeDownloadTask = this.store.DownloadAsync(activeBlobName, cancellationToken);
-            await Task.WhenAll(instanceDownloadTask, activeDownloadTask).ConfigureAwait(false);
-
-            BlobDownloadData? instanceBlob = instanceDownloadTask.Result;
-            BlobDownloadData? activeBlob = activeDownloadTask.Result;
+            instanceBlob = await this.store.DownloadAsync(
+                instanceBlobName,
+                this.options.MaxHistoryBlobSizeBytes,
+                cancellationToken).ConfigureAwait(false);
 
             if (instanceBlob is null)
             {
-                await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, cancellationToken)
-                    .ConfigureAwait(false);
-                return true;
-            }
-
-            ActiveMarkerPayload? activePayload = activeBlob is not null
-                ? NdjsonHistoryLogSerializer.DeserializeActiveMarker(activeBlob.Content)
-                : null;
-
-            long appendOffset = instanceBlob.ContentLength;
-            IReadOnlyList<HistoryLogBatch> batches = this.serializer.Deserialize(instanceBlob.Content, out bool hasTruncatedTail);
-
-            if (hasTruncatedTail)
-            {
-                ReadOnlyMemory<byte> recoveryMarker = this.serializer.GetTruncatedTailRecoveryMarker();
-                if (!recoveryMarker.IsEmpty)
+                // Orphan marker(s) whose instance blob does not exist: safe to delete immediately because cold creators
+                // durably upload inbox/ StartOrchestration before creating active markers (W07).
+                foreach ((string markerBlob, _) in markers)
                 {
-                    appendOffset = await this.store.AppendBytesAsync(
-                        instanceBlobName,
-                        recoveryMarker,
-                        leaseId,
-                        appendOffset,
-                        this.options.MaxAppendBlockSizeBytes,
-                        cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            ReconstructedLogState reconstructed = ReconstructFromBatches(batches);
-            BlobNaming.TryReadMetadataSummary(instanceBlob.Metadata, out InstanceMetadataSummary? metadataSummary);
-
-            // Case 1: Crashed mid-ContinueAsNew between writing active/{id} seed and finishing reset/Turn 1.
-            if (activePayload is { IsContinueAsNewSeed: true, PendingStart: { } canStart }
-                && !string.Equals(
-                    activePayload.ExecutionId,
-                    reconstructed.ExecutionStarted?.OrchestrationInstance?.ExecutionId,
-                    StringComparison.Ordinal))
-            {
-                DateTimeOffset now = this.UtcNow();
-                DateTimeOffset createdAt = metadataSummary?.CreatedAt ?? canStart.Timestamp;
-
-                if (appendOffset > 0)
-                {
-                    Dictionary<string, string> resetMeta = BlobNaming.CreateBlobMetadata(
-                        instanceId,
-                        canStart.Name,
-                        canStart.Version,
-                        activePayload.ExecutionId,
-                        OrchestrationRuntimeStatus.Running,
-                        createdAt,
-                        now,
-                        canStart.Tags);
-
-                    await this.store.CreateAppendBlobAsync(
-                        instanceBlobName,
-                        resetMeta,
-                        leaseId,
-                        ifNoneMatch: false,
-                        cancellationToken).ConfigureAwait(false);
-                    appendOffset = 0;
-                }
-
-                ActiveInstanceState canState = new(
-                    instanceId,
-                    canStart.Name,
-                    canStart.Version ?? string.Empty,
-                    activePayload.ExecutionId,
-                    canStart.Input,
-                    canStart.Tags,
-                    canStart.ParentInstance,
-                    createdAt,
-                    now,
-                    OrchestrationRuntimeStatus.Running,
-                    leaseId,
-                    appendOffset);
-
-                if (this.activeInstances.TryAdd(instanceId, canState))
-                {
-                    leaseTransferred = true;
-                    this.StartLeaseRenewal(canState);
-                    lock (canState.SyncRoot)
-                    {
-                        canState.Inbox.Enqueue(new PendingInboxItem(canStart));
-                        if (activePayload.CarryoverEvents is not null)
-                        {
-                            foreach (HistoryEvent ev in activePayload.CarryoverEvents)
-                            {
-                                canState.Inbox.Enqueue(new PendingInboxItem(ev));
-                            }
-                        }
-
-                        foreach (HistoryEvent ev in reconstructed.TrailingUnprocessedInputs)
-                        {
-                            canState.Inbox.Enqueue(new PendingInboxItem(ev));
-                        }
-                    }
-
-                    this.TriggerTurnLoop(canState);
-                }
-
-                return true;
-            }
-
-            // Case 2: Empty committed history (Pending start, future StartAt, or crash before Turn 1 committed).
-            if (reconstructed.CommittedEvents.Count == 0)
-            {
-                if (activePayload?.PendingStart is not { } pendingStart)
-                {
-                    await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, cancellationToken)
+                    await this.store.DeleteBlobIfExistsAsync(markerBlob, leaseId: null, expectedETag: null, cancellationToken)
                         .ConfigureAwait(false);
-                    return true;
                 }
 
-                string execId = pendingStart.OrchestrationInstance?.ExecutionId
-                    ?? (string.IsNullOrEmpty(activePayload.ExecutionId) ? Guid.NewGuid().ToString("N") : activePayload.ExecutionId);
-                DateTimeOffset createdAt = metadataSummary?.CreatedAt ?? pendingStart.Timestamp;
+                return false;
+            }
 
-                ActiveInstanceState pendingState = new(
+            // R05: Never downgrade a higher partition epoch! If another worker already took over at a higher epoch,
+            // immediately fence our stale partition and abort recovery.
+            long existingEpoch = BlobNaming.ReadEpoch(instanceBlob.Metadata);
+            if (existingEpoch > partition.Epoch)
+            {
+                this.logger.LogWarning(
+                    "Detected higher epoch ({ExistingEpoch} > {LocalEpoch}) on '{InstanceId}'; fencing stale partition {PartitionId}.",
+                    existingEpoch,
+                    partition.Epoch,
                     instanceId,
-                    pendingStart.Name,
-                    pendingStart.Version ?? string.Empty,
+                    partition.PartitionId);
+                await this.ReleaseOwnedPartitionAsync(partition.PartitionId, releaseLeaseInStorage: false)
+                    .ConfigureAwait(false);
+                return false;
+            }
+
+            // If already finalized (terminal metadata and no active markers), do not mutate its ETag.
+            if (markers.Count == 0
+                && BlobNaming.TryReadMetadataSummary(instanceBlob.Metadata, out InstanceMetadataSummary? termCheck)
+                && IsTerminal(termCheck.Status))
+            {
+                return false;
+            }
+
+            Dictionary<string, string> epochMeta = new(instanceBlob.Metadata, StringComparer.OrdinalIgnoreCase)
+            {
+                ["epoch"] = partition.Epoch.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            };
+
+            try
+            {
+                fencedETag = await this.store.SetMetadataAsync(
+                    instanceBlobName,
+                    epochMeta,
+                    leaseId: null,
+                    expectedETag: instanceBlob.ETag,
+                    cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (BlobLeaseFencedException)
+            {
+                if (partition.IsFenced)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // Download any present active marker blobs for this instance.
+        List<(string BlobName, string ExecutionId, string ETag, ActiveMarkerPayload Payload)> loadedMarkers = [];
+        foreach ((string markerBlob, string markerExecId) in markers)
+        {
+            BlobDownloadData? mData = await this.store.DownloadAsync(
+                markerBlob,
+                this.options.MaxHistoryBlobSizeBytes,
+                cancellationToken).ConfigureAwait(false);
+            if (mData is not null)
+            {
+                ActiveMarkerPayload? parsed = NdjsonHistoryLogSerializer.DeserializeActiveMarker(mData.Content);
+                if (parsed is not null)
+                {
+                    loadedMarkers.Add((markerBlob, markerExecId, mData.ETag, parsed));
+                }
+            }
+        }
+
+        long appendOffset = instanceBlob.ContentLength;
+        int committedBlockCount = instanceBlob.CommittedBlockCount;
+        string currentETag = fencedETag;
+        IReadOnlyList<HistoryLogBatch> batches = this.serializer.Deserialize(instanceBlob.Content, out bool hasTruncatedTail);
+
+        if (hasTruncatedTail)
+        {
+            ReadOnlyMemory<byte> recoveryMarker = this.serializer.GetTruncatedTailRecoveryMarker();
+            if (!recoveryMarker.IsEmpty)
+            {
+                BlobWriteResult markerResult = await this.store.AppendBytesAsync(
+                    instanceBlobName,
+                    recoveryMarker,
+                    currentETag,
+                    appendOffset,
+                    this.options.MaxAppendBlockSizeBytes,
+                    cancellationToken).ConfigureAwait(false);
+                currentETag = markerResult.ETag;
+                appendOffset = markerResult.ContentLength;
+                committedBlockCount = markerResult.CommittedBlockCount;
+            }
+        }
+
+        ReconstructedLogState reconstructed = ReconstructFromBatches(batches);
+        BlobNaming.TryReadMetadataSummary(instanceBlob.Metadata, out InstanceMetadataSummary? metadataSummary);
+
+        string? currentExecId = reconstructed.ExecutionStarted?.OrchestrationInstance?.ExecutionId
+            ?? metadataSummary?.ExecutionId;
+
+        // Find the active marker matching the current executionId (if any) and delete any stale/uncommitted markers
+        // (including any uncommitted next-generation ContinueAsNew marker left by a crash before blob reset).
+        (string BlobName, string ExecutionId, string ETag, ActiveMarkerPayload Payload)? currentMarker = null;
+        foreach (var entry in loadedMarkers)
+        {
+            if (string.IsNullOrEmpty(currentExecId)
+                || string.Equals(entry.ExecutionId, currentExecId, StringComparison.Ordinal))
+            {
+                currentMarker = entry;
+            }
+            else
+            {
+                await this.store.DeleteBlobIfExistsAsync(entry.BlobName, leaseId: null, expectedETag: entry.ETag, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        // V01: Replay ALL unacknowledged outbox messages from BOTH history AND currentMarker.PendingOutbox
+        // across EVERY recovery case (Case 1 empty, Case 2 terminal, Case 3 active)!
+        List<OutboxMessageRecord> combinedOutboxToReplay = [];
+        HashSet<string> replayIds = new(StringComparer.Ordinal);
+        if (currentMarker?.Payload.PendingOutbox is { Count: > 0 } markerPendingOutbox)
+        {
+            foreach (OutboxMessageRecord msg in markerPendingOutbox)
+            {
+                if (!reconstructed.AcknowledgedOutboxMessageIds.Contains(msg.MessageId) && replayIds.Add(msg.MessageId))
+                {
+                    combinedOutboxToReplay.Add(msg);
+                }
+            }
+        }
+
+        foreach (OutboxMessageRecord msg in reconstructed.OutboxMessagesToReplay)
+        {
+            if (replayIds.Add(msg.MessageId))
+            {
+                combinedOutboxToReplay.Add(msg);
+            }
+        }
+
+        if (combinedOutboxToReplay.Count > 0)
+        {
+            await this.DeliverOutboxMessagesAsync(combinedOutboxToReplay, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // Case 1: Empty committed history (Pending start, future StartAt, crash before Turn 1, OR crash right after
+        // ContinueAsNew reset instances/{id} to 0 bytes with metadata.exec == nextExecId).
+        if (reconstructed.CommittedEvents.Count == 0)
+        {
+            if (currentMarker?.Payload.PendingStart is not { } pendingStart)
+            {
+                if (currentMarker is { } orphan)
+                {
+                    await this.store.DeleteBlobIfExistsAsync(orphan.BlobName, leaseId: null, expectedETag: orphan.ETag, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                return false;
+            }
+
+            string execId = pendingStart.OrchestrationInstance?.ExecutionId
+                ?? (!string.IsNullOrEmpty(currentMarker.Value.ExecutionId) ? currentMarker.Value.ExecutionId : Guid.NewGuid().ToString("N"));
+            DateTimeOffset createdAt = metadataSummary?.CreatedAt ?? pendingStart.Timestamp;
+
+            ActiveInstanceState pendingState = new(
+                partition.PartitionId,
+                partition.Epoch,
+                instanceId,
+                instanceBlobName,
+                pendingStart.Name,
+                pendingStart.Version ?? string.Empty,
+                execId,
+                pendingStart.Input,
+                pendingStart.Tags,
+                pendingStart.ParentInstance,
+                createdAt,
+                createdAt,
+                OrchestrationRuntimeStatus.Pending,
+                currentETag,
+                appendOffset,
+                committedBlockCount,
+                currentMarker.Value.ETag);
+
+            foreach (string msgId in reconstructed.ProcessedMessageIds)
+            {
+                pendingState.RecordProcessedMessageId(msgId);
+            }
+
+            if (currentMarker.Value.Payload.RecentProcessedMessageIds is { Count: > 0 } carriedMsgIds)
+            {
+                pendingState.CarriedProcessedMessageIds = carriedMsgIds;
+                foreach (string msgId in carriedMsgIds)
+                {
+                    pendingState.RecordProcessedMessageId(msgId);
+                }
+            }
+
+            foreach (OutboxMessageRecord replayedMsg in combinedOutboxToReplay)
+            {
+                pendingState.PendingOutboxAcks.Enqueue(replayedMsg.MessageId);
+            }
+
+            if (!this.TryRegisterActiveInstance(partition, instanceId, pendingState))
+            {
+                return false;
+            }
+
+            if (pendingStart.ScheduledStartTimestamp is { } startAt && startAt > this.UtcNow())
+            {
+                this.ScheduleDelayedStart(
+                    pendingState,
                     execId,
-                    pendingStart.Input,
-                    pendingStart.Tags,
-                    pendingStart.ParentInstance,
-                    createdAt,
-                    createdAt,
-                    OrchestrationRuntimeStatus.Pending,
-                    leaseId,
-                    appendOffset);
-
-                if (!this.activeInstances.TryAdd(instanceId, pendingState))
+                    startAt,
+                    pendingStart,
+                    currentMarker.Value.Payload.CarryoverEvents,
+                    reconstructed.TrailingUnprocessedInputs);
+            }
+            else
+            {
+                lock (pendingState.SyncRoot)
                 {
-                    return true;
-                }
-
-                leaseTransferred = true;
-                this.StartLeaseRenewal(pendingState);
-
-                if (pendingStart.ScheduledStartTimestamp is { } startAt && startAt > this.UtcNow())
-                {
-                    this.ScheduleDelayedStart(
-                        pendingState,
-                        execId,
-                        startAt,
-                        pendingStart,
-                        activePayload.CarryoverEvents,
-                        reconstructed.TrailingUnprocessedInputs);
-                }
-                else
-                {
-                    lock (pendingState.SyncRoot)
+                    pendingState.Inbox.Enqueue(new PendingInboxItem(pendingStart));
+                    if (currentMarker.Value.Payload.CarryoverEvents is not null)
                     {
-                        pendingState.Inbox.Enqueue(new PendingInboxItem(pendingStart));
-                        if (activePayload.CarryoverEvents is not null)
-                        {
-                            foreach (HistoryEvent ev in activePayload.CarryoverEvents)
-                            {
-                                pendingState.Inbox.Enqueue(new PendingInboxItem(ev));
-                            }
-                        }
-
-                        foreach (HistoryEvent ev in reconstructed.TrailingUnprocessedInputs)
+                        foreach (HistoryEvent ev in currentMarker.Value.Payload.CarryoverEvents)
                         {
                             pendingState.Inbox.Enqueue(new PendingInboxItem(ev));
                         }
                     }
 
-                    this.TriggerTurnLoop(pendingState);
-                }
-
-                return true;
-            }
-
-            ExecutionStartedEvent startedEvent = reconstructed.ExecutionStarted
-                ?? throw new InvalidDataException($"Committed history for '{instanceId}' is missing ExecutionStartedEvent.");
-
-            string recoveredExecutionId = startedEvent.OrchestrationInstance?.ExecutionId
-                ?? metadataSummary?.ExecutionId
-                ?? string.Empty;
-            DateTimeOffset recoveredCreatedAt = metadataSummary?.CreatedAt ?? startedEvent.Timestamp;
-            DateTimeOffset recoveredLastUpdated = reconstructed.CommittedEvents[^1].Timestamp;
-
-            // Case 3: Committed history is already terminal (crashed after AppendBlockAsync, before finalizing).
-            if (reconstructed.ExecutionCompleted is { } completedEvent)
-            {
-                ActiveInstanceState terminalState = new(
-                    instanceId,
-                    startedEvent.Name,
-                    startedEvent.Version ?? string.Empty,
-                    recoveredExecutionId,
-                    startedEvent.Input,
-                    startedEvent.Tags,
-                    startedEvent.ParentInstance,
-                    recoveredCreatedAt,
-                    completedEvent.Timestamp,
-                    completedEvent.OrchestrationStatus,
-                    leaseId,
-                    appendOffset)
-                {
-                    SerializedOutput = completedEvent.Result,
-                    SerializedCustomStatus = reconstructed.CustomStatus,
-                    FailureDetails = completedEvent.FailureDetails,
-                };
-
-                leaseTransferred = true;
-                await this.FinalizeTerminalInstanceLockedAsync(terminalState, leaseId, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (startedEvent.ParentInstance is { OrchestrationInstance: { } parentInst } parent)
-                {
-                    _ = Task.Run(
-                        () => this.DeliverSubOrchestrationCompletionAsync(
-                        parentInst.InstanceId,
-                        parentInst.ExecutionId,
-                        parent.TaskScheduledId,
-                        completedEvent.OrchestrationStatus,
-                        completedEvent.Result,
-                            completedEvent.FailureDetails),
-                        CancellationToken.None);
-                }
-
-                return true;
-            }
-
-            // Case 4: Non-terminal active orchestration (Running or Suspended).
-            OrchestrationRuntimeStatus recoveredStatus = reconstructed.IsSuspended
-                ? OrchestrationRuntimeStatus.Suspended
-                : OrchestrationRuntimeStatus.Running;
-
-            ActiveInstanceState state = new(
-                instanceId,
-                startedEvent.Name,
-                startedEvent.Version ?? string.Empty,
-                recoveredExecutionId,
-                startedEvent.Input,
-                startedEvent.Tags,
-                startedEvent.ParentInstance,
-                recoveredCreatedAt,
-                recoveredLastUpdated,
-                recoveredStatus,
-                leaseId,
-                appendOffset)
-            {
-                SerializedCustomStatus = reconstructed.CustomStatus,
-            };
-            state.History.AddRange(reconstructed.CommittedEvents);
-            foreach (string childId in reconstructed.ChildInstanceIds)
-            {
-                state.ChildInstanceIds.Add(childId);
-            }
-
-            if (!this.activeInstances.TryAdd(instanceId, state))
-            {
-                return true;
-            }
-
-            leaseTransferred = true;
-            this.StartLeaseRenewal(state);
-
-            // Re-queue any cold unprocessed input events appended after the last committed turn.
-            if (reconstructed.TrailingUnprocessedInputs.Count > 0)
-            {
-                lock (state.SyncRoot)
-                {
                     foreach (HistoryEvent ev in reconstructed.TrailingUnprocessedInputs)
                     {
-                        state.Inbox.Enqueue(new PendingInboxItem(ev));
+                        pendingState.Inbox.Enqueue(new PendingInboxItem(ev));
                     }
                 }
+
+                this.TriggerTurnLoop(pendingState);
             }
 
-            // Re-dispatch unresolved activities (at-least-once semantics).
-            foreach (TaskScheduledEvent openActivity in reconstructed.OpenActivities)
-            {
-                ActivityExecutionRequest actReq = new(
-                    new OrchestrationInstance(state.InstanceId, state.ExecutionId),
-                    openActivity.Name,
-                    openActivity.Version,
-                    openActivity.EventId,
-                    openActivity.Input,
-                    openActivity.Tags,
-                    openActivity.ParentTraceContext);
-
-                _ = Task.Run(() => this.DispatchActivityAsync(runtime, state, actReq), CancellationToken.None);
-            }
-
-            // Re-arm unresolved timers.
-            foreach (TimerCreatedEvent openTimer in reconstructed.OpenTimers)
-            {
-                this.ScheduleDurableTimer(state, state.ExecutionId, openTimer.EventId, openTimer.FireAt);
-            }
-
-            // Reconcile unresolved sub-orchestrations.
-            foreach (SubOrchestrationInstanceCreatedEvent openSub in reconstructed.OpenSubOrchestrations)
-            {
-                if (openSub.Tags is not null
-                    && openSub.Tags.TryGetValue(FireAndForgetTag, out string? ff)
-                    && string.Equals(ff, "true", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                await this.ReconcileOpenSubOrchestrationAsync(state, openSub, cancellationToken).ConfigureAwait(false);
-            }
-
-            this.TriggerTurnLoop(state);
             return true;
         }
-        finally
+
+        // Case 2: Committed history is already terminal (crashed after AppendBlockAsync, before finalizing).
+        // T06: Allow terminal finalization even if ExecutionStartedEvent was omitted on a legacy Turn-1 failure batch
+        // by falling back to metadataSummary / currentMarker.
+        if (reconstructed.ExecutionCompleted is { } completedEvent)
         {
-            if (!leaseTransferred)
+            ExecutionStartedEvent? terminalStart = reconstructed.ExecutionStarted ?? currentMarker?.Payload.PendingStart;
+            string termName = terminalStart?.Name ?? metadataSummary?.Name ?? string.Empty;
+            string termVersion = terminalStart?.Version ?? metadataSummary?.Version ?? string.Empty;
+            string termExecId = terminalStart?.OrchestrationInstance?.ExecutionId
+                ?? metadataSummary?.ExecutionId
+                ?? currentMarker?.ExecutionId
+                ?? string.Empty;
+            DateTimeOffset termCreatedAt = metadataSummary?.CreatedAt ?? terminalStart?.Timestamp ?? completedEvent.Timestamp;
+            IReadOnlyDictionary<string, string>? termTags = terminalStart?.Tags ?? metadataSummary?.Tags;
+
+            ActiveInstanceState terminalState = new(
+                partition.PartitionId,
+                partition.Epoch,
+                instanceId,
+                instanceBlobName,
+                termName,
+                termVersion,
+                termExecId,
+                terminalStart?.Input,
+                termTags,
+                terminalStart?.ParentInstance,
+                termCreatedAt,
+                completedEvent.Timestamp,
+                completedEvent.OrchestrationStatus,
+                currentETag,
+                appendOffset,
+                committedBlockCount,
+                currentMarker?.ETag)
             {
-                await this.store.ReleaseLeaseAsync(instanceBlobName, leaseId, CancellationToken.None).ConfigureAwait(false);
+                SerializedOutput = completedEvent.Result,
+                SerializedCustomStatus = reconstructed.CustomStatus,
+                FailureDetails = completedEvent.FailureDetails,
+                CommittedOutput = completedEvent.Result,
+                CommittedCustomStatus = reconstructed.CustomStatus,
+                CommittedFailureDetails = completedEvent.FailureDetails,
+            };
+
+            if (terminalStart?.ParentInstance is { OrchestrationInstance: { } parentInst } parent)
+            {
+                OutboxMessageRecord parentDone = CreateSubOrchestrationCompletionOutbox(
+                    sourceInstanceId: instanceId,
+                    sourceExecutionId: termExecId,
+                    parentInstanceId: parentInst.InstanceId,
+                    parentExecutionId: parentInst.ExecutionId,
+                    taskScheduledId: parent.TaskScheduledId,
+                    status: completedEvent.OrchestrationStatus,
+                    output: completedEvent.Result,
+                    failure: completedEvent.FailureDetails);
+                terminalState.UndeliveredOutbox[parentDone.MessageId] = parentDone;
+            }
+
+            await this.FinalizeTerminalInstanceLockedAsync(
+                terminalState,
+                completedEvent.OrchestrationStatus,
+                completedEvent.Timestamp,
+                cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+
+        ExecutionStartedEvent startedEvent = reconstructed.ExecutionStarted
+            ?? throw new InvalidDataException($"Committed history for '{instanceId}' is missing ExecutionStartedEvent.");
+
+        string recoveredExecutionId = startedEvent.OrchestrationInstance?.ExecutionId
+            ?? metadataSummary?.ExecutionId
+            ?? string.Empty;
+        DateTimeOffset recoveredCreatedAt = metadataSummary?.CreatedAt ?? startedEvent.Timestamp;
+        DateTimeOffset recoveredLastUpdated = reconstructed.CommittedEvents[^1].Timestamp;
+
+        // Case 3: Non-terminal active orchestration (Running or Suspended).
+        OrchestrationRuntimeStatus recoveredStatus = reconstructed.IsSuspended
+            ? OrchestrationRuntimeStatus.Suspended
+            : OrchestrationRuntimeStatus.Running;
+
+        ActiveInstanceState state = new(
+            partition.PartitionId,
+            partition.Epoch,
+            instanceId,
+            instanceBlobName,
+            startedEvent.Name,
+            startedEvent.Version ?? string.Empty,
+            recoveredExecutionId,
+            startedEvent.Input,
+            startedEvent.Tags,
+            startedEvent.ParentInstance,
+            recoveredCreatedAt,
+            recoveredLastUpdated,
+            recoveredStatus,
+            currentETag,
+            appendOffset,
+            committedBlockCount,
+            currentMarker?.ETag)
+        {
+            SerializedCustomStatus = reconstructed.CustomStatus,
+            CommittedCustomStatus = reconstructed.CustomStatus,
+        };
+        state.History.AddRange(reconstructed.CommittedEvents);
+        state.CommittedHistoryCount = reconstructed.CommittedEvents.Count;
+        foreach (string childId in reconstructed.ChildInstanceIds)
+        {
+            state.ChildInstanceIds.Add(childId);
+        }
+
+        // U05 & V07: Restore BOTH marker-carried dedupe IDs from ContinueAsNew AND history-committed dedupe IDs!
+        if (currentMarker?.Payload.RecentProcessedMessageIds is { Count: > 0 } carriedActiveMsgIds)
+        {
+            state.CarriedProcessedMessageIds = carriedActiveMsgIds;
+            foreach (string msgId in carriedActiveMsgIds)
+            {
+                state.RecordProcessedMessageId(msgId);
             }
         }
+
+        foreach (string msgId in reconstructed.ProcessedMessageIds)
+        {
+            state.RecordProcessedMessageId(msgId);
+        }
+
+        // Any replayed outbox messages (history or ContinueAsNew marker) we just delivered above can be acknowledged on the next turn commit.
+        foreach (OutboxMessageRecord replayedMsg in combinedOutboxToReplay)
+        {
+            state.PendingOutboxAcks.Enqueue(replayedMsg.MessageId);
+        }
+
+        if (!this.TryRegisterActiveInstance(partition, instanceId, state))
+        {
+            return false;
+        }
+
+        if (reconstructed.TrailingUnprocessedInputs.Count > 0)
+        {
+            lock (state.SyncRoot)
+            {
+                foreach (HistoryEvent ev in reconstructed.TrailingUnprocessedInputs)
+                {
+                    state.Inbox.Enqueue(new PendingInboxItem(ev));
+                }
+            }
+        }
+
+        // Re-dispatch unresolved activities (at-least-once semantics).
+        foreach (TaskScheduledEvent openActivity in reconstructed.OpenActivities)
+        {
+            ActivityExecutionRequest actReq = new(
+                new OrchestrationInstance(state.InstanceId, state.ExecutionId),
+                openActivity.Name,
+                openActivity.Version,
+                openActivity.EventId,
+                openActivity.Input,
+                openActivity.Tags,
+                openActivity.ParentTraceContext);
+
+            _ = Task.Run(() => this.DispatchActivityAsync(runtime, state, actReq), CancellationToken.None);
+        }
+
+        // Re-arm unresolved timers in memory.
+        foreach (TimerCreatedEvent openTimer in reconstructed.OpenTimers)
+        {
+            this.ScheduleDurableTimer(state, state.ExecutionId, openTimer.EventId, openTimer.FireAt);
+        }
+
+        // Reconcile unresolved sub-orchestrations (R09: strictly verifies ParentInstance match!).
+        foreach (SubOrchestrationInstanceCreatedEvent openSub in reconstructed.OpenSubOrchestrations)
+        {
+            if (openSub.Tags is not null
+                && openSub.Tags.TryGetValue(FireAndForgetTag, out string? ff)
+                && string.Equals(ff, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            await this.ReconcileOpenSubOrchestrationAsync(state, openSub, cancellationToken).ConfigureAwait(false);
+        }
+
+        this.TriggerTurnLoop(state);
+        return true;
+    }
+
+    bool TryRegisterActiveInstance(OwnedPartitionState partition, string instanceId, ActiveInstanceState state)
+    {
+        if (partition.IsFenced)
+        {
+            state.MarkFenced();
+            return false;
+        }
+
+        // T04: If another active state is already registered, fence the losing state and return false so it never dispatches work.
+        if (!this.activeInstances.TryAdd(instanceId, state))
+        {
+            state.MarkFenced();
+            return false;
+        }
+
+        // Re-check partition fencing after insertion to prevent leaks after ReleaseOwnedPartitionAsync.
+        if (partition.IsFenced)
+        {
+            this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(instanceId, state));
+            state.MarkFenced();
+            return false;
+        }
+
+        return true;
     }
 
     async Task ReconcileOpenSubOrchestrationAsync(
@@ -482,59 +739,30 @@ public sealed partial class AzureBlobDurableTaskBackend
         SubOrchestrationInstanceCreatedEvent openSub,
         CancellationToken cancellationToken)
     {
-        string childBlobName = BlobNaming.InstanceBlobName(openSub.InstanceId);
+        string childBlobName = this.GetInstanceBlobName(openSub.InstanceId);
         BlobPropertiesData? childProps = await this.store.GetPropertiesAsync(childBlobName, cancellationToken)
             .ConfigureAwait(false);
 
-        if (childProps is null)
-        {
-            // Crashed after committing SubOrchestrationInstanceCreatedEvent on parent before creating child.
-            ParentInstanceInfo parentInfo = new(
-                openSub.EventId,
-                parentState.Name,
-                parentState.Version,
-                new OrchestrationInstance(parentState.InstanceId, parentState.ExecutionId));
-
-            _ = Task.Run(
-                async () =>
-                {
-                    try
-                    {
-                        await this.CreateOrchestrationCoreAsync(
-                            openSub.Name,
-                            openSub.Version,
-                            openSub.InstanceId,
-                            openSub.Input,
-                            openSub.Tags,
-                            scheduledStartTime: null,
-                            dedupeStatuses: [],
-                            parentInstance: parentInfo,
-                            parentTraceContext: openSub.ParentTraceContext,
-                            cancellationToken: CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        this.logger.LogError(
-                            ex,
-                            "Failed to re-create missing sub-orchestration '{SubInstanceId}' during recovery.",
-                            openSub.InstanceId);
-                    }
-                },
-                CancellationToken.None);
-            return;
-        }
-
-        if (BlobNaming.TryReadMetadataSummary(childProps.Metadata, out InstanceMetadataSummary? childSummary)
+        if (childProps is not null
+            && BlobNaming.TryReadMetadataSummary(childProps.Metadata, out InstanceMetadataSummary? childSummary)
             && IsTerminal(childSummary.Status))
         {
-            // Child already completed before crash, before parent recorded its completion.
-            BlobDownloadData? childDownload = await this.store.DownloadAsync(childBlobName, cancellationToken)
+            BlobDownloadData? childDownload = await this.store
+                .DownloadAsync(childBlobName, this.options.MaxHistoryBlobSizeBytes, cancellationToken)
                 .ConfigureAwait(false);
             if (childDownload is not null)
             {
                 IReadOnlyList<HistoryLogBatch> childBatches = this.serializer.Deserialize(childDownload.Content, out _);
                 ReconstructedLogState childState = ReconstructFromBatches(childBatches);
-                if (childState.ExecutionCompleted is { } childCompleted)
+
+                // R09: Only synthesize completion if this terminal child actually belongs to THIS parent execution and task ID!
+                ParentInstanceInfo? childParent = childState.ExecutionStarted?.ParentInstance;
+                bool belongsToThisParent = childParent is not null
+                    && childParent.TaskScheduledId == openSub.EventId
+                    && string.Equals(childParent.OrchestrationInstance?.InstanceId, parentState.InstanceId, StringComparison.Ordinal)
+                    && string.Equals(childParent.OrchestrationInstance?.ExecutionId, parentState.ExecutionId, StringComparison.Ordinal);
+
+                if (belongsToThisParent && childState.ExecutionCompleted is { } childCompleted)
                 {
                     DateTimeOffset now = this.UtcNow();
                     HistoryEvent completionEvent = childCompleted.OrchestrationStatus == OrchestrationRuntimeStatus.Completed
@@ -570,6 +798,12 @@ public sealed partial class AzureBlobDurableTaskBackend
         IReadOnlyList<HistoryEvent>? carryoverEvents,
         IReadOnlyList<HistoryEvent>? additionalInputs)
     {
+        lock (state.SyncRoot)
+        {
+            state.IsAwaitingScheduledStart = true;
+            state.PendingScheduledStart = startedEvent;
+        }
+
         TimeSpan delay = startAt - this.UtcNow();
         if (delay <= TimeSpan.Zero)
         {
@@ -619,11 +853,16 @@ public sealed partial class AzureBlobDurableTaskBackend
     {
         lock (state.SyncRoot)
         {
-            if (state.IsFenced || IsTerminal(state.Status) || !string.Equals(state.ExecutionId, executionId, StringComparison.Ordinal))
+            if (state.IsFenced
+                || IsTerminal(state.Status)
+                || !state.IsAwaitingScheduledStart
+                || !string.Equals(state.ExecutionId, executionId, StringComparison.Ordinal))
             {
                 return;
             }
 
+            state.IsAwaitingScheduledStart = false;
+            state.PendingScheduledStart = null;
             state.Inbox.Enqueue(new PendingInboxItem(startedEvent));
             if (carryoverEvents is not null)
             {
@@ -639,6 +878,16 @@ public sealed partial class AzureBlobDurableTaskBackend
                 {
                     state.Inbox.Enqueue(new PendingInboxItem(ev));
                 }
+            }
+
+            if (state.PreStartBuffer.Count > 0)
+            {
+                foreach (PendingInboxItem buffered in state.PreStartBuffer)
+                {
+                    state.Inbox.Enqueue(buffered);
+                }
+
+                state.PreStartBuffer.Clear();
             }
         }
 
@@ -658,21 +907,55 @@ public sealed partial class AzureBlobDurableTaskBackend
         Dictionary<int, TimerCreatedEvent> openTimers = [];
         Dictionary<int, SubOrchestrationInstanceCreatedEvent> openSubs = [];
         HashSet<string> childInstanceIds = new(StringComparer.Ordinal);
+        Dictionary<int, string> openSubStartMessageIds = [];
+        Dictionary<string, OutboxMessageRecord> unacknowledgedOutbox = new(StringComparer.Ordinal);
+        HashSet<string> acknowledgedOutboxIds = new(StringComparer.Ordinal);
+        HashSet<string> processedMessageIds = new(StringComparer.Ordinal);
 
         foreach (HistoryLogBatch batch in batches)
         {
+            if (batch.ProcessedMessageIds is { Count: > 0 })
+            {
+                foreach (string msgId in batch.ProcessedMessageIds)
+                {
+                    processedMessageIds.Add(msgId);
+                }
+            }
+
+            if (batch.AcknowledgedOutboxMessageIds is { Count: > 0 })
+            {
+                foreach (string ackedId in batch.AcknowledgedOutboxMessageIds)
+                {
+                    acknowledgedOutboxIds.Add(ackedId);
+                    unacknowledgedOutbox.Remove(ackedId);
+                }
+            }
+
             if (batch.IsUnprocessedInput)
             {
                 trailingUnprocessed.AddRange(batch.Events);
                 continue;
             }
 
-            // A committed turn consumes any prior cold unprocessed input batches.
+            // A committed turn consumes any prior unprocessed input batches.
             trailingUnprocessed.Clear();
 
             if (batch.HasCustomStatusUpdate)
             {
                 customStatus = batch.CustomStatus;
+            }
+
+            // T01: Retain ALL committed outbox messages across coalesced and multi-turn histories until durably acknowledged!
+            if (batch.OutboxMessages is { Count: > 0 })
+            {
+                foreach (OutboxMessageRecord msg in batch.OutboxMessages)
+                {
+                    unacknowledgedOutbox[msg.MessageId] = msg;
+                    if (msg.Kind == MessageKinds.StartOrchestration && msg.StartEvent?.ParentInstance is { } pInfo)
+                    {
+                        openSubStartMessageIds[pInfo.TaskScheduledId] = msg.MessageId;
+                    }
+                }
             }
 
             foreach (HistoryEvent ev in batch.Events)
@@ -713,9 +996,19 @@ public sealed partial class AzureBlobDurableTaskBackend
                         break;
                     case SubOrchestrationInstanceCompletedEvent subCompleted:
                         openSubs.Remove(subCompleted.TaskScheduledId);
+                        if (openSubStartMessageIds.Remove(subCompleted.TaskScheduledId, out string? doneSubMsgId))
+                        {
+                            unacknowledgedOutbox.Remove(doneSubMsgId);
+                        }
+
                         break;
                     case SubOrchestrationInstanceFailedEvent subFailed:
                         openSubs.Remove(subFailed.TaskScheduledId);
+                        if (openSubStartMessageIds.Remove(subFailed.TaskScheduledId, out string? failedSubMsgId))
+                        {
+                            unacknowledgedOutbox.Remove(failedSubMsgId);
+                        }
+
                         break;
                 }
             }
@@ -731,7 +1024,10 @@ public sealed partial class AzureBlobDurableTaskBackend
             OpenActivities: [.. openActivities.Values],
             OpenTimers: [.. openTimers.Values],
             OpenSubOrchestrations: [.. openSubs.Values],
-            ChildInstanceIds: childInstanceIds);
+            ChildInstanceIds: childInstanceIds,
+            OutboxMessagesToReplay: [.. unacknowledgedOutbox.Values],
+            ProcessedMessageIds: processedMessageIds,
+            AcknowledgedOutboxMessageIds: acknowledgedOutboxIds);
     }
 
     internal sealed record ReconstructedLogState(
@@ -744,5 +1040,8 @@ public sealed partial class AzureBlobDurableTaskBackend
         IReadOnlyList<TaskScheduledEvent> OpenActivities,
         IReadOnlyList<TimerCreatedEvent> OpenTimers,
         IReadOnlyList<SubOrchestrationInstanceCreatedEvent> OpenSubOrchestrations,
-        IReadOnlySet<string> ChildInstanceIds);
+        IReadOnlySet<string> ChildInstanceIds,
+        IReadOnlyList<OutboxMessageRecord> OutboxMessagesToReplay,
+        IReadOnlySet<string> ProcessedMessageIds,
+        IReadOnlySet<string> AcknowledgedOutboxMessageIds);
 }

@@ -1,0 +1,227 @@
+# Azure Blob Storage Backend
+
+`Microsoft.DurableTask.AzureBlobStorage` is a lightweight, blobs-only backend for Durable Task .NET v2. It runs inside your application process and stores all workflow state in a single Azure Blob container.
+
+![Azure Blob Storage Backend Layout](images/blob-storage-layout.svg)
+
+## Why a blobs-only backend?
+
+Traditional Azure Storage backends use both Azure Queues and Azure Tables. A short three-activity workflow can require more than a dozen queue and table calls, plus queue polling delays.
+
+This backend is designed for **API scenarios** where you want durable execution with minimal latency and simple infrastructure:
+
+- **One Azure resource**: Uses only Azure Blobs (no Azure Tables, no Azure Queues, no Event Hubs, no gRPC sidecar). Works identically with Azure Storage and Azurite.
+- **Pipelined checkpointing**: Executes activities and timers immediately in memory while flushing turns asynchronously via a single-writer per-instance background loop. Fast sequential turns coalesce automatically into fewer `AppendBlock` calls, while client acknowledgements and cross-instance outbox messages still wait for durability.
+- **Instant in-process notifications**: Waiting for a workflow to complete resolves directly in memory when the instance runs on the local worker.
+- **Multi-worker concurrency and live failover**: Workers dynamically balance a fixed set of partitions (default: `4`, immutable after hub creation). If one worker crashes, surviving workers acquire its expired partition leases and resume in-progress workflows without restarting.
+- **Low idle overhead**: Idle waiting orchestrations evict their history from memory while keeping lightweight timers in memory and renewing only the `P` partition leases.
+
+**Current scope**: Supports orchestrations, activities, timers, external events, sub-orchestrations, retries, `ContinueAsNew`, management/query APIs, multi-worker partition balancing, durable outbox delivery, and live crash recovery. Durable Entities are not included in this initial release.
+
+## Getting Started
+
+Register the backend with Microsoft Entra ID (recommended) or a connection string (including Azurite):
+
+```csharp
+using Azure.Identity;
+using Microsoft.DurableTask.AzureBlobStorage;
+
+builder.Services.AddAzureBlobDurableTask(
+    storage =>
+    {
+        storage.AccountUri = new Uri("https://myaccount.blob.core.windows.net");
+        storage.Credential = new DefaultAzureCredential();
+        storage.ContainerName = "durabletask";
+    },
+    tasks =>
+    {
+        tasks.AddOrchestratorFunc<string, string>("Hello", async (ctx, name) =>
+            await ctx.CallActivityAsync<string>("Greet", name));
+        tasks.AddActivityFunc<string, string>("Greet", (_, name) => $"Hello, {name}!");
+    });
+```
+
+For local development with Azurite, set `storage.ConnectionString = "UseDevelopmentStorage=true"` instead of `AccountUri`.
+
+For a complete runnable example with Azurite setup instructions, see [samples/AzureBlobStorageConsoleApp](../samples/AzureBlobStorageConsoleApp/README.md).
+
+## How Storage Is Organized
+
+Everything lives in one blob container (default: `durabletask`) under five paths:
+
+- **`hub.json` (Block Blob)** — Immutable hub configuration created once on startup. Stores `partitionCount` (default `4`) and prevents workers or clients from connecting with a different partition count later.
+- **`partitions/p<NNN>` (Block Blob)** — One lease blob per partition (`p000`–`p003` by default). Workers acquire and rebalance these `P` leases instead of holding one lease per orchestration.
+- **`instances/<id>.jsonl` (Append Blob)** — The durable event log for one orchestration (using the `.jsonl` extension and `application/x-ndjson` `Content-Type` from the default NDJSON serializer; custom `IHistoryLogSerializer` implementations can override `FileExtension` and `ContentType`). Each committed turn appends one line fenced by `If-Match: <ETag>` and `If-Append-Position-Equal`. HTTP metadata headers (`status`, `name`, `epoch`, `createdat`, `lastupdatedat`, `tags`) serve status checks and queries without downloading the log.
+- **`active/p<NNN>/<id>` (Block Blob)** — A partitioned marker that exists only while an orchestration is pending, running, or suspended. It is deleted only after final metadata updates and terminal outbox deliveries finish.
+- **`inbox/p<NNN>/<msgId>` (Block Blob)** — A durable inbox for cross-worker client commands, cold client starts, and idempotent cross-instance outbox deliveries. Hot same-worker calls bypass the inbox completely.
+
+> Instance IDs containing special characters (such as `/`, spaces, non-BMP Unicode, or a trailing `.`) are safely UTF-8 percent-encoded in blob names.
+
+## How a Workflow Runs
+
+When a client schedules an auto-ID orchestration, the backend generates an ID that hashes to one of the local worker's owned partitions. Execution uses **pipelined checkpointing** (similar to DTS's Beskar engine): activities and timers start immediately in memory while at most one ETag-fenced `AppendBlock` flushes in the background. Fast sequential turns coalesce into a single append, while client acknowledgements (`ScheduleNew`, `RaiseEvent`, `WaitForInstanceCompletion`) and outbound outbox messages always wait for durability:
+
+```mermaid
+sequenceDiagram
+    participant App as Your App (Client + Worker)
+    participant Blob as Azure Blob Storage
+
+    App->>Blob: Write active/p001/order-1/<execId> + create instances/order-1.jsonl (Running)
+    Note over App: Run Turn 1 + start Activity 1 immediately
+    App->>Blob: Append Turn 1 (If-Match ETag) [runs in parallel with Activity 1]
+    Note over App: Fast follow-up turns run in memory & coalesce
+    App->>Blob: Append coalesced Turns 2..N (If-Match ETag)
+    App->>Blob: Update final metadata (Completed) + delete active/p001/order-1/<execId>
+```
+
+External client responses on an owned partition (`ScheduleNew`, `RaiseEvent`, `Terminate`, `Suspend`, `Resume`, `WaitForInstanceCompletion`) and outbound cross-instance messages (`SendEvent`, `CreateSubOrchestration`, child completions) are released **only after** their `AppendBlock` succeeds. Cold-client and cross-worker calls return after durably uploading their command blob to `inbox/p<NNN>/`. If the process crashes mid-flight, surviving workers recover from the last durable append and replay any unfinished activities (at-least-once).
+
+## Reliability and Limits
+
+### Partition leases and ETag fencing
+
+Only the worker that owns partition `p` writes to instances hashed to `p`. Every append checks both `If-Match: <ETag>` and `If-Append-Position-Equal`, and every metadata update and reset checks `If-Match: <ETag>`. When a partition moves to another worker, recovery bumps each active instance's ETag with the new partition epoch. Any delayed write from a paused old worker fails immediately with HTTP 412.
+
+### Multi-worker live failover and durable outbox
+
+Workers maintain `P` partition leases (`LeaseDuration`, default 15 seconds) and check `partitions/` on `PartitionRebalanceInterval` (default 5 seconds):
+
+1. **Live failover**: If one worker crashes, surviving workers detect the expired partition leases, acquire them, list only `active/p<NNN>/`, and resume every in-progress workflow with no restart.
+2. **Cross-worker and cold client commands**: Commands targeting another worker's partition write a message to `inbox/p<NNN>/`. Each worker performs one worker-level `ListBlobs("inbox/")` check with exponential backoff (`50 ms` to `5 s`) when idle.
+3. **Durable outbox**: Outbound external events, terminations, sub-orchestration starts, and child-to-parent completions commit atomically inside the source turn's `HistoryLogBatch` and deliver idempotently to `inbox/p<target>/` with receiver-side deduplication.
+
+### Idle instance eviction and in-memory timers
+
+When an active orchestration has no in-flight activities and stays idle past `IdleInstanceEvictionTimeout` (default 30 seconds), the worker evicts its history and extended session from memory while keeping lightweight timers in memory. History reloads from `instances/<id>.jsonl` automatically when a timer fires or an event arrives.
+
+### Eternal orchestrations (`ContinueAsNew`) and the 50,000-block limit
+
+Azure Append Blobs allow at most 50,000 committed blocks per blob:
+
+- **`ContinueAsNew`**: Delivers pending outbox messages, writes the next generation's active marker (`active/p<NNN>/<id>/<nextExecId>`), atomically resets `instances/<id>.jsonl` to 0 bytes / 0 blocks under `If-Match: <ETag>`, and deletes the old generation's marker. No extra append to the old blob is required, so `ContinueAsNew` never hits the 50,000-block limit while resetting.
+- **Automatic fail-safe**: If an orchestration without `ContinueAsNew` approaches 50,000 blocks (reserved 4-block safety margin), the backend aborts the turn and durably marks the orchestration `Failed` with `AppendBlobBlockLimitExceeded` so it never hits an unrecoverable storage error.
+
+### Payloads larger than 4 MiB
+
+Azure Append Blobs cap a single append at 4 MiB. Larger turns are split automatically into sequential 4 MiB chunks. If a process crashes between chunks, recovery detects the incomplete line, appends a recovery marker (`{"aborted":true}`), and skips both lines on subsequent reads.
+
+## What the Blob Data Looks Like
+
+By default, the append log uses human-readable **UTF-8 NDJSON** (one JSON object per line), so you can inspect any workflow directly in Azure Storage Explorer. You can plug in a different codec (such as compressed binary frames) via `AzureBlobStorageOptions.HistoryLogSerializer`.
+
+### 1. Blob metadata headers (`instances/order-42.jsonl`)
+
+```http
+x-ms-meta-instanceid: order-42
+x-ms-meta-name: OrderWorkflow
+x-ms-meta-version: v1
+x-ms-meta-executionid: 7a3f9c2e8b1d4a6f9e0c1b2a3d4e5f60
+x-ms-meta-status: Completed
+x-ms-meta-createdat: 2026-12-09T14:30:00.1234567Z
+x-ms-meta-lastupdatedat: 2026-12-09T14:30:01.3420000Z
+x-ms-meta-tags: eyJlbnYiOiJwcm9kIiwidGVhbSI6ImNoZWNrb3V0In0=
+```
+
+*(Base64 `tags` decodes to `{"env":"prod","team":"checkout"}`.)*
+
+### 2. Append Blob body (`instances/order-42.jsonl`)
+
+In storage, each batch is a single compact JSON line separated by `\n`. The two turns below are formatted across multiple lines for readability:
+
+**Line 1 — Start + Turn 1 (schedules `ChargeCard` and sets custom status):**
+
+```json
+{
+  "events": [
+    { "type": "OrchestratorStarted", "id": -1, "ts": "2026-12-09T14:30:00.1200000Z" },
+    {
+      "type": "ExecutionStarted",
+      "id": -1,
+      "ts": "2026-12-09T14:30:00.1000000Z",
+      "name": "OrderWorkflow",
+      "version": "v1",
+      "input": "{\"orderId\":42,\"amount\":49.95}",
+      "instance": { "instanceId": "order-42", "executionId": "7a3f9c2e8b1d4a6f9e0c1b2a3d4e5f60" },
+      "tags": { "env": "prod", "team": "checkout" }
+    },
+    {
+      "type": "TaskScheduled",
+      "id": 0,
+      "ts": "2026-12-09T14:30:00.1350000Z",
+      "name": "ChargeCard",
+      "version": "v1",
+      "input": "{\"orderId\":42,\"amount\":49.95}"
+    },
+    { "type": "OrchestratorCompleted", "id": -1, "ts": "2026-12-09T14:30:00.1350000Z" }
+  ],
+  "hasCustomStatus": true,
+  "customStatus": "\"Charging card\""
+}
+```
+
+**Line 2 — Activity completion + Turn 2 (completes orchestration):**
+
+```json
+{
+  "events": [
+    { "type": "OrchestratorStarted", "id": -1, "ts": "2026-12-09T14:30:01.3400000Z" },
+    { "type": "TaskCompleted", "id": -1, "ts": "2026-12-09T14:30:01.3380000Z", "taskId": 0, "result": "\"receipt-99\"" },
+    { "type": "ExecutionCompleted", "id": -1, "ts": "2026-12-09T14:30:01.3420000Z", "status": "Completed", "result": "{\"receipt\":\"receipt-99\"}" },
+    { "type": "OrchestratorCompleted", "id": -1, "ts": "2026-12-09T14:30:01.3420000Z" }
+  ],
+  "hasCustomStatus": true,
+  "customStatus": "\"Paid\""
+}
+```
+
+If an activity fails, the batch includes a `TaskFailed` event with a `failure` object (`errorType`, `errorMessage`, `stackTrace`, optional `properties`, and optional `inner`). When a separate client process sends an external event or termination signal while another worker owns the partition, it writes a message to `inbox/p<NNN>/`. Events arriving before a delayed `StartAt` time are persisted durably in `instances/<id>.jsonl` with `"unprocessed": true` so they survive crashes before Turn 1 executes.
+
+### 3. Active marker blob (`active/p001/order-42/<executionId>`)
+
+Written before Turn 1 (or before a `ContinueAsNew` reset, with optional `"carryover"` events, `"recentMsgIds"`, and `"pendingOutbox"`) and deleted on completion or generation replacement:
+
+```json
+{
+  "executionId": "7a3f9c2e8b1d4a6f9e0c1b2a3d4e5f60",
+  "pendingStart": {
+    "type": "ExecutionStarted",
+    "id": -1,
+    "ts": "2026-12-09T14:30:00.1000000Z",
+    "name": "OrderWorkflow",
+    "version": "v1",
+    "input": "{\"orderId\":42,\"amount\":49.95}",
+    "instance": { "instanceId": "order-42", "executionId": "7a3f9c2e8b1d4a6f9e0c1b2a3d4e5f60" }
+  }
+}
+```
+
+### 4. Truncated multi-chunk recovery
+
+If a >4 MiB append is interrupted mid-write, recovery appends `{"aborted":true}` on the next line and skips both lines when reading:
+
+```text
+{"events":[{"type":"OrchestratorStarted",...,"result":"\"partial-payload-cut-off
+{"aborted":true}
+{"events":[{"type":"OrchestratorStarted",...,"result":"\"complete-reexecuted-payload\""}]}
+```
+
+## Key Configuration Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `AccountUri` / `Credential` | — | Storage account URI with `TokenCredential` (defaults to `DefaultAzureCredential`). |
+| `ConnectionString` | — | Storage connection string (for Azurite or key-based auth). Set this or `AccountUri`, not both. |
+| `ContainerName` | `"durabletask"` | Blob container name. |
+| `PartitionCount` | `4` | Fixed partition count (1–256). Persisted in `hub.json` and immutable after hub creation. |
+| `LeaseDuration` | `15s` | Partition lease duration (15–60 seconds). Shorter leases speed up hard-crash failover. |
+| `PartitionRebalanceInterval` | `5s` | How often workers check `partitions/` for rebalancing and failover. |
+| `InboxPollingInterval` / `MaxInboxPollingInterval` | `50ms` / `5s` | Adaptive worker-level inbox polling interval for cross-worker and cold-client messages. |
+| `IdleInstanceEvictionTimeout` | `30s` | How long idle orchestration history stays in memory before eviction (timers stay in memory). |
+| `MaxAppendBlockSizeBytes` | `4 MiB` | Chunk threshold for automatic multi-block appends. |
+| `MaxHistoryBlobSizeBytes` | `64 MiB` | Maximum allowed history blob download size. |
+| `MaxConcurrentOrchestrations` / `MaxConcurrentActivities` | `64` / `128` | Per-worker concurrency limits. |
+| `HistoryLogSerializer` | NDJSON | Optional custom `IHistoryLogSerializer` implementation. |
+
+## Performance
+
+See [Performance Benchmarks](benchmarks.md) for throughput, latency, CPU, memory, and estimated Azure Storage cost comparisons against DTFx `AzureStorage`.

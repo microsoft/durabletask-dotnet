@@ -44,7 +44,7 @@ public class WorkflowAndManagementTests
         // 3: TaskCompleted(1) + TaskScheduled(2)
         // 4: TaskCompleted(2) + ExecutionCompleted
         Assert.Equal(4, store.AppendBlockCallCount);
-        Assert.False(store.BlobExists(BlobNaming.ActiveBlobName(instanceId)));
+        Assert.Empty(store.ListBlobNames(BlobNaming.ActivePrefix));
         Assert.Contains(history, e => e is ExecutionStartedEvent s && s.Name == "Chain");
         Assert.Equal(3, history.Count(e => e is TaskScheduledEvent));
         Assert.Equal(3, history.Count(e => e is TaskCompletedEvent));
@@ -228,10 +228,9 @@ public class WorkflowAndManagementTests
         Assert.Equal(OrchestrationRuntimeStatus.Completed, result.RuntimeStatus);
         Assert.Equal(4, result.ReadOutputAs<int>());
 
-        // The append blob was reset on each ContinueAsNew so the final blob contains ONLY the last generation's 2 blocks:
-        // Block 1: Start(3) + TaskScheduled(Inc(3))
-        // Block 2: TaskCompleted(4) + ExecutionCompleted(4)
-        Assert.Equal(2, store.GetCommittedBlockCount(BlobNaming.InstanceBlobName(instanceId)));
+        // The append blob was reset on each ContinueAsNew so the final blob contains ONLY the last generation's
+        // 1–2 blocks (depending on pipelined coalescing of Turn 1 and Turn 2).
+        Assert.InRange(store.GetCommittedBlockCount(BlobNaming.InstanceBlobName(instanceId)), 1, 2);
         Assert.Single(finalHistory.OfType<TaskScheduledEvent>());
     }
 

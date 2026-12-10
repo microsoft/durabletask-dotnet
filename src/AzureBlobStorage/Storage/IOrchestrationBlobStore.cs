@@ -5,13 +5,14 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.Client;
 
 namespace Microsoft.DurableTask.AzureBlobStorage.Storage;
 
 /// <summary>
-/// Internal abstraction over Azure Blob Storage operations for orchestration append blobs, active markers,
-/// blob metadata queries, and per-instance leases.
+/// Internal abstraction over Azure Blob Storage operations for partitioned orchestration append blobs,
+/// active markers, inbox messages, blob metadata queries, ETag fencing, and partition leases.
 /// </summary>
 internal interface IOrchestrationBlobStore
 {
@@ -21,73 +22,70 @@ internal interface IOrchestrationBlobStore
     Task EnsureContainerExistsAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// Creates or resets an append blob at 0 bytes with initial metadata.
+    /// Creates or resets an append blob at 0 bytes with initial metadata, fenced by optional ETag or If-None-Match.
     /// </summary>
-    /// <param name="blobName">The blob path within the container.</param>
-    /// <param name="metadata">Initial ASCII-safe metadata key/value pairs.</param>
-    /// <param name="leaseId">Optional active lease ID when resetting an existing leased append blob.</param>
-    /// <param name="ifNoneMatch">If <c>true</c>, fails with <see cref="BlobAlreadyExistsException"/> when the blob already exists.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    Task CreateAppendBlobAsync(
+    Task<BlobWriteResult> CreateAppendBlobAsync(
         string blobName,
         IDictionary<string, string> metadata,
-        string? leaseId,
+        string? expectedETag,
         bool ifNoneMatch,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? contentType = null);
 
     /// <summary>
-    /// Appends bytes to an append blob under an active lease and exact append-position guard,
+    /// Appends bytes to an append blob under an ETag and exact append-position guard,
     /// automatically chunking payloads larger than <paramref name="maxBlockSizeBytes"/>.
     /// </summary>
-    /// <param name="blobName">The blob path within the container.</param>
-    /// <param name="content">The bytes to append.</param>
-    /// <param name="leaseId">The active lease ID fencing this write.</param>
-    /// <param name="expectedAppendOffset">The expected current byte length of the append blob.</param>
-    /// <param name="maxBlockSizeBytes">Maximum bytes per single <c>AppendBlock</c> call.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>The new byte offset after all chunks have been appended.</returns>
-    Task<long> AppendBytesAsync(
+    Task<BlobWriteResult> AppendBytesAsync(
         string blobName,
         ReadOnlyMemory<byte> content,
-        string leaseId,
+        string expectedETag,
         long expectedAppendOffset,
         int maxBlockSizeBytes,
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Replaces blob metadata on an existing blob, fenced by an optional active lease ID.
+    /// Replaces blob metadata on an existing blob, fenced by an optional lease ID or ETag.
     /// </summary>
-    Task SetMetadataAsync(
+    Task<string> SetMetadataAsync(
         string blobName,
         IDictionary<string, string> metadata,
         string? leaseId,
+        string? expectedETag,
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Downloads a blob's bytes and metadata, or returns <c>null</c> if the blob does not exist.
+    /// Downloads a blob's bytes, metadata, ETag, and committed block count, or returns <c>null</c> if not found.
+    /// Throws <see cref="InvalidDataException"/> if the blob exceeds <paramref name="maxBytes"/>.
     /// </summary>
-    Task<BlobDownloadData?> DownloadAsync(string blobName, CancellationToken cancellationToken);
+    Task<BlobDownloadData?> DownloadAsync(
+        string blobName,
+        long? maxBytes,
+        CancellationToken cancellationToken);
 
     /// <summary>
-    /// Reads a blob's metadata and byte length without downloading its body, or returns <c>null</c> if it does not exist.
+    /// Reads a blob's metadata, byte length, ETag, and committed block count without downloading its body.
     /// </summary>
     Task<BlobPropertiesData?> GetPropertiesAsync(string blobName, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Uploads (creates or overwrites) a block blob.
+    /// Uploads (creates or overwrites) a block blob. When <paramref name="ifNoneMatch"/> is <c>true</c>,
+    /// throws <see cref="BlobAlreadyExistsException"/> if the blob already exists.
     /// </summary>
-    Task UploadBlockBlobAsync(
+    Task<string> UploadBlockBlobAsync(
         string blobName,
         ReadOnlyMemory<byte> content,
         IDictionary<string, string>? metadata,
+        bool ifNoneMatch,
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Deletes a blob if it exists.
+    /// Deletes a blob if it exists, optionally fenced by a lease ID or ETag.
     /// </summary>
     Task<bool> DeleteBlobIfExistsAsync(
         string blobName,
         string? leaseId,
+        string? expectedETag,
         CancellationToken cancellationToken);
 
     /// <summary>
@@ -96,6 +94,16 @@ internal interface IOrchestrationBlobStore
     IAsyncEnumerable<BlobListItemData> ListBlobsAsync(
         string prefix,
         bool includeMetadata,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Lists a single page of blobs matching <paramref name="prefix"/> using a storage continuation token.
+    /// </summary>
+    Task<BlobListPageData> ListBlobsPageAsync(
+        string prefix,
+        bool includeMetadata,
+        string? continuationToken,
+        int? pageSizeHint,
         CancellationToken cancellationToken);
 
     /// <summary>
@@ -119,18 +127,32 @@ internal interface IOrchestrationBlobStore
     Task ReleaseLeaseAsync(string blobName, string leaseId, CancellationToken cancellationToken);
 }
 
+internal sealed record BlobWriteResult(
+    string ETag,
+    long ContentLength,
+    int CommittedBlockCount);
+
 internal sealed record BlobDownloadData(
     ReadOnlyMemory<byte> Content,
     IReadOnlyDictionary<string, string> Metadata,
-    long ContentLength);
+    long ContentLength,
+    string ETag,
+    int CommittedBlockCount);
 
 internal sealed record BlobPropertiesData(
     IReadOnlyDictionary<string, string> Metadata,
-    long ContentLength);
+    long ContentLength,
+    string ETag,
+    int CommittedBlockCount);
 
 internal sealed record BlobListItemData(
     string Name,
-    IReadOnlyDictionary<string, string> Metadata);
+    IReadOnlyDictionary<string, string> Metadata,
+    bool IsLeased = false);
+
+internal sealed record BlobListPageData(
+    IReadOnlyList<BlobListItemData> Items,
+    string? ContinuationToken);
 
 internal sealed class BlobAlreadyExistsException(string message, Exception? inner = null)
     : Exception(message, inner);
@@ -143,12 +165,232 @@ internal sealed class BlobLeaseFencedException(string message, Exception? inner 
 /// </summary>
 internal static class BlobNaming
 {
+    public const string HubConfigBlobName = "hub.json";
+    public const string PartitionsPrefix = "partitions/";
     public const string InstancesPrefix = "instances/";
     public const string ActivePrefix = "active/";
+    public const string InboxPrefix = "inbox/";
 
     const int MaxEncodedTagsMetadataLength = 2048;
+    // Leave headroom below Azure Blob Storage's 8,192-byte metadata limit for header framing
+    // and longest status transition ("Terminated").
+    const int MaxTotalMetadataBytes = 7400;
 
-    public static string InstanceBlobName(string instanceId) => InstancesPrefix + EncodeInstanceId(instanceId);
+    /// <summary>
+    /// Deterministically maps an <paramref name="instanceId"/> to a partition index in <c>[0, partitionCount)</c>
+    /// using 32-bit FNV-1a over UTF-8 bytes so routing is stable across processes and platforms.
+    /// </summary>
+    public static int GetPartitionId(string instanceId, int partitionCount)
+    {
+        if (partitionCount <= 1)
+        {
+            return 0;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(instanceId);
+        uint hash = 2166136261u;
+        for (int i = 0; i < utf8.Length; i++)
+        {
+            hash ^= utf8[i];
+            hash *= 16777619u;
+        }
+
+        return (int)(hash % (uint)partitionCount);
+    }
+
+    public static string PartitionBlobName(int partitionId) => $"{PartitionsPrefix}p{partitionId:D3}";
+
+    public static string PartitionActivePrefix(int partitionId) => $"{ActivePrefix}p{partitionId:D3}/";
+
+    public static string PartitionInboxPrefix(int partitionId) => $"{InboxPrefix}p{partitionId:D3}/";
+
+    /// <summary>
+    /// Builds a per-execution active marker path (<c>active/pNNN/{encodedInstanceId}/{encodedExecutionId}</c>)
+    /// so concurrent creations, terminal cleanups, and ContinueAsNew generations never clobber each other's markers.
+    /// </summary>
+    public static string ActiveBlobName(int partitionId, string instanceId, string executionId)
+        => $"{ActivePrefix}p{partitionId:D3}/{EncodeInstanceId(instanceId)}/{EncodeInstanceId(executionId)}";
+
+    /// <summary>
+    /// Builds a chronologically sortable inbox blob path (<c>inbox/pNNN/{ticksUtc}-{kind}-{encodedId}</c>).
+    /// </summary>
+    public static string InboxBlobName(int partitionId, DateTimeOffset timestampUtc, string kind, string messageId)
+        => $"{InboxPrefix}p{partitionId:D3}/{timestampUtc.UtcTicks:D19}-{kind}-{EncodeInstanceId(messageId)}";
+
+    /// <summary>
+    /// Builds a deterministic, chronologically sortable, idempotent inbox blob path for outbox messages
+    /// using the message's frozen commit timestamp plus its deterministic <paramref name="messageId"/> (V05).
+    /// </summary>
+    public static string DeterministicInboxBlobName(int partitionId, DateTimeOffset frozenTimestampUtc, string messageId)
+        => $"{InboxPrefix}p{partitionId:D3}/{frozenTimestampUtc.UtcTicks:D19}-{EncodeInstanceId(messageId)}";
+
+    public static bool TryParseActiveMarkerPath(
+        string blobName,
+        int expectedPartitionId,
+        out string instanceId,
+        out string executionId)
+    {
+        instanceId = string.Empty;
+        executionId = string.Empty;
+        string prefix = PartitionActivePrefix(expectedPartitionId);
+        if (!blobName.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> remainder = blobName.AsSpan(prefix.Length);
+        int slash = remainder.IndexOf('/');
+        if (slash <= 0 || slash >= remainder.Length - 1)
+        {
+            return false;
+        }
+
+        instanceId = Uri.UnescapeDataString(remainder[..slash].ToString());
+        executionId = Uri.UnescapeDataString(remainder[(slash + 1)..].ToString());
+        return instanceId.Length > 0 && executionId.Length > 0;
+    }
+
+    public static bool TryParsePartitionBlobName(string blobName, out int partitionId)
+    {
+        partitionId = -1;
+        if (!blobName.StartsWith(PartitionsPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> suffix = blobName.AsSpan(PartitionsPrefix.Length);
+        return suffix.Length >= 2
+            && suffix[0] == 'p'
+            && int.TryParse(suffix[1..], NumberStyles.None, CultureInfo.InvariantCulture, out partitionId);
+    }
+
+    public static bool TryParsePartitionedPath(
+        string blobName,
+        string rootPrefix,
+        out int partitionId,
+        out string remainder)
+    {
+        partitionId = -1;
+        remainder = string.Empty;
+        if (!blobName.StartsWith(rootPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> afterRoot = blobName.AsSpan(rootPrefix.Length);
+        int slash = afterRoot.IndexOf('/');
+        if (slash < 2 || afterRoot[0] != 'p')
+        {
+            return false;
+        }
+
+        if (!int.TryParse(afterRoot[1..slash], NumberStyles.None, CultureInfo.InvariantCulture, out partitionId))
+        {
+            return false;
+        }
+
+        remainder = afterRoot[(slash + 1)..].ToString();
+        return remainder.Length > 0;
+    }
+
+    public static void ValidateInstanceId(string instanceId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        for (int i = 0; i < instanceId.Length; i++)
+        {
+            char c = instanceId[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= instanceId.Length || !char.IsLowSurrogate(instanceId[i + 1]))
+                {
+                    throw new ArgumentException("Instance ID contains an unpaired UTF-16 surrogate character.", nameof(instanceId));
+                }
+
+                i++;
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                throw new ArgumentException("Instance ID contains an unpaired UTF-16 surrogate character.", nameof(instanceId));
+            }
+        }
+
+        // U17: Azure Blob Storage enforces a 1,024-character limit on blob names. Account for the longest derived
+        // path: active/pNNN/{encodedInstanceId}/{32-char-executionId}.
+        const int AzureMaxBlobNameLength = 1024;
+        int encodedLength = EncodeInstanceId(instanceId).Length;
+        int maxDerivedBlobLength = ActivePrefix.Length + 5 + encodedLength + 1 + 32;
+        if (maxDerivedBlobLength > AzureMaxBlobNameLength)
+        {
+            throw new ArgumentException(
+                $"Encoded instance ID length ({encodedLength} characters) exceeds Azure Blob Storage's maximum supported blob path length.",
+                nameof(instanceId));
+        }
+    }
+
+    public static string ValidateFileExtension(string? fileExtension)
+    {
+        if (string.IsNullOrEmpty(fileExtension))
+        {
+            return string.Empty;
+        }
+
+        const int MaxExtensionLength = 32;
+        if (fileExtension.Length > MaxExtensionLength
+            || fileExtension[0] != '.'
+            || fileExtension.Length < 2
+            || fileExtension[^1] == '.'
+            || fileExtension.Contains("..", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"History log FileExtension '{fileExtension}' must be empty or 2 to {MaxExtensionLength} characters, start with '.', not end with '.', and not contain '..'.",
+                nameof(fileExtension));
+        }
+
+        for (int i = 1; i < fileExtension.Length; i++)
+        {
+            char c = fileExtension[i];
+            if (c is not ((>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '.' or '-' or '_'))
+            {
+                throw new ArgumentException(
+                    $"History log FileExtension '{fileExtension}' contains unsupported character '{c}'. Only ASCII letters, digits, '.', '-', and '_' are allowed.",
+                    nameof(fileExtension));
+            }
+        }
+
+        return fileExtension;
+    }
+
+    public static string? ValidateContentType(string? contentType)
+    {
+        if (contentType is null)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            throw new ArgumentException(
+                "History log ContentType must be null or a non-empty MIME media type.",
+                nameof(contentType));
+        }
+
+        foreach (char c in contentType)
+        {
+            if (c < 0x20 || c == 0x7F)
+            {
+                throw new ArgumentException(
+                    "History log ContentType must not contain control characters.",
+                    nameof(contentType));
+            }
+        }
+
+        return contentType;
+    }
+
+    public static string InstanceBlobName(
+        string instanceId,
+        string? fileExtension = NdjsonHistoryLogSerializer.DefaultFileExtension)
+        => InstancesPrefix + EncodeInstanceId(instanceId) + (fileExtension ?? string.Empty);
 
     public static string ActiveBlobName(string instanceId) => ActivePrefix + EncodeInstanceId(instanceId);
 
@@ -159,15 +401,27 @@ internal static class BlobNaming
             return InstancesPrefix;
         }
 
-        // Encode everything except the trailing-dot guard so prefix listing remains a superset of matching blobs.
-        return InstancesPrefix + EncodeCore(instanceIdPrefix, escapeTrailingDot: false);
+        // Trailing '.' is escaped as '%2E' for exact IDs ending in '.', while longer IDs keep '.' literal.
+        // Trimming a trailing '.' keeps the server-side prefix a true superset; exact StartsWith filtering runs client-side.
+        string effectivePrefix = instanceIdPrefix.TrimEnd('.');
+        if (effectivePrefix.Length == 0)
+        {
+            return InstancesPrefix;
+        }
+
+        return InstancesPrefix + EncodeCore(effectivePrefix, escapeTrailingDot: false);
     }
 
-    public static string DecodeInstanceIdFromBlobName(string blobName, string prefix)
+    public static string DecodeInstanceIdFromBlobName(string blobName, string prefix, string? fileExtension = null)
     {
         string encoded = blobName.StartsWith(prefix, StringComparison.Ordinal)
             ? blobName[prefix.Length..]
             : blobName;
+        if (!string.IsNullOrEmpty(fileExtension) && encoded.EndsWith(fileExtension, StringComparison.Ordinal))
+        {
+            encoded = encoded[..^fileExtension.Length];
+        }
+
         return Uri.UnescapeDataString(encoded);
     }
 
@@ -179,25 +433,42 @@ internal static class BlobNaming
     static string EncodeCore(string value, bool escapeTrailingDot)
     {
         StringBuilder sb = new(value.Length);
-        for (int i = 0; i < value.Length; i++)
-        {
-            char c = value[i];
-            bool isLast = i == value.Length - 1;
-            bool isSafe = (c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-' or '_' or ':' or '~')
-                || (c == '.' && !(escapeTrailingDot && isLast));
+        Span<byte> utf8Buffer = stackalloc byte[4];
 
-            if (isSafe)
+        for (int i = 0; i < value.Length;)
+        {
+            System.Buffers.OperationStatus status = Rune.DecodeFromUtf16(value.AsSpan(i), out Rune rune, out int charsConsumed);
+            bool isLast = (i + charsConsumed) >= value.Length;
+            i += charsConsumed;
+
+            if (status == System.Buffers.OperationStatus.Done && rune.IsAscii)
             {
-                sb.Append(c);
+                char c = (char)rune.Value;
+                bool isSafe = (c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-' or '_' or ':' or '~')
+                    || (c == '.' && !(escapeTrailingDot && isLast));
+
+                if (isSafe)
+                {
+                    sb.Append(c);
+                    continue;
+                }
+            }
+
+            if (status == System.Buffers.OperationStatus.Done)
+            {
+                int byteCount = rune.EncodeToUtf8(utf8Buffer);
+                for (int b = 0; b < byteCount; b++)
+                {
+                    sb.Append('%');
+                    sb.Append(utf8Buffer[b].ToString("X2", CultureInfo.InvariantCulture));
+                }
             }
             else
             {
-                byte[] bytes = Encoding.UTF8.GetBytes([c]);
-                foreach (byte b in bytes)
-                {
-                    sb.Append('%');
-                    sb.Append(b.ToString("X2", CultureInfo.InvariantCulture));
-                }
+                // Preserve invalid standalone code units deterministically via hex encoding without colliding with U+FFFD.
+                char raw = value[i - charsConsumed];
+                sb.Append("%U");
+                sb.Append(((ushort)raw).ToString("X4", CultureInfo.InvariantCulture));
             }
         }
 
@@ -212,34 +483,68 @@ internal static class BlobNaming
         OrchestrationRuntimeStatus status,
         DateTimeOffset createdAt,
         DateTimeOffset lastUpdatedAt,
-        IReadOnlyDictionary<string, string>? tags)
+        IReadOnlyDictionary<string, string>? tags,
+        long? epoch = null)
     {
         Dictionary<string, string> metadata = new(StringComparer.OrdinalIgnoreCase)
         {
             ["instanceid"] = Uri.EscapeDataString(instanceId),
             ["name"] = Uri.EscapeDataString(name),
-            ["executionid"] = executionId,
+            ["executionid"] = Uri.EscapeDataString(executionId ?? string.Empty),
             ["status"] = status.ToString(),
             ["createdat"] = createdAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
             ["lastupdatedat"] = lastUpdatedAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
         };
 
+        if (epoch is { } epochVal)
+        {
+            metadata["epoch"] = epochVal.ToString(CultureInfo.InvariantCulture);
+        }
+
         if (!string.IsNullOrEmpty(version))
         {
-            metadata["version"] = Uri.EscapeDataString(version);
+            string encodedVersion = Uri.EscapeDataString(version);
+            if (EstimateMetadataBytes(metadata) + "version".Length + encodedVersion.Length + 16 <= MaxTotalMetadataBytes)
+            {
+                metadata["version"] = encodedVersion;
+            }
         }
 
         if (tags is { Count: > 0 })
         {
             string tagsJson = JsonSerializer.Serialize(tags);
             string encodedTags = Convert.ToBase64String(Encoding.UTF8.GetBytes(tagsJson));
-            if (encodedTags.Length <= MaxEncodedTagsMetadataLength)
+            if (encodedTags.Length <= MaxEncodedTagsMetadataLength
+                && EstimateMetadataBytes(metadata) + "tags".Length + encodedTags.Length + 16 <= MaxTotalMetadataBytes)
             {
                 metadata["tags"] = encodedTags;
             }
+            else
+            {
+                // U17: Flag omitted oversized tags so metadata-only readers fall back to full blob history instead of returning empty tags.
+                metadata["tagstrunc"] = "1";
+            }
+        }
+
+        if (EstimateMetadataBytes(metadata) > MaxTotalMetadataBytes)
+        {
+            throw new ArgumentException(
+                $"Orchestration metadata for instance '{instanceId}' exceeds the Azure Blob Storage 8 KiB metadata limit.");
         }
 
         return metadata;
+    }
+
+    static int EstimateMetadataBytes(IDictionary<string, string> metadata)
+    {
+        int total = 0;
+        foreach (KeyValuePair<string, string> pair in metadata)
+        {
+            // Account for "x-ms-meta-{key}: {value}\r\n" header overhead.
+            total += 14 + pair.Key.Length + pair.Value.Length;
+        }
+
+        return total;
     }
 
     public static bool TryReadMetadataSummary(
@@ -261,7 +566,7 @@ internal static class BlobNaming
             ? Uri.UnescapeDataString(rawVersion)
             : string.Empty;
         string executionId = TryGetCaseInsensitive(metadata, "executionid", out string? rawExecId)
-            ? rawExecId
+            ? Uri.UnescapeDataString(rawExecId)
             : string.Empty;
 
         DateTimeOffset createdAt = TryGetCaseInsensitive(metadata, "createdat", out string? rawCreated)
@@ -294,6 +599,11 @@ internal static class BlobNaming
             }
         }
 
+        long epoch = TryGetCaseInsensitive(metadata, "epoch", out string? rawEpoch)
+            && long.TryParse(rawEpoch, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedEpoch)
+                ? parsedEpoch
+                : 0;
+
         summary = new InstanceMetadataSummary(
             instanceId,
             name,
@@ -302,8 +612,17 @@ internal static class BlobNaming
             status,
             createdAt,
             lastUpdatedAt,
-            tags);
+            tags,
+            epoch);
         return true;
+    }
+
+    public static long ReadEpoch(IReadOnlyDictionary<string, string> metadata)
+    {
+        return TryGetCaseInsensitive(metadata, "epoch", out string? rawEpoch)
+            && long.TryParse(rawEpoch, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed)
+                ? parsed
+                : 0;
     }
 
     static bool TryGetCaseInsensitive(IReadOnlyDictionary<string, string> metadata, string key, out string value)
@@ -336,7 +655,8 @@ internal sealed record InstanceMetadataSummary(
     OrchestrationRuntimeStatus Status,
     DateTimeOffset CreatedAt,
     DateTimeOffset LastUpdatedAt,
-    IReadOnlyDictionary<string, string> Tags)
+    IReadOnlyDictionary<string, string> Tags,
+    long Epoch = 0)
 {
     public OrchestrationMetadata ToOrchestrationMetadata(
         bool includeInputsAndOutputs = false,

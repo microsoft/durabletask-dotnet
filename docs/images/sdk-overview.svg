@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 330" width="720" height="330" role="img" aria-label="Durable Task .NET v2 overview">
+  <title>Durable Task .NET v2 Overview</title>
+  <defs>
+    <style>
+      .canvas { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.5; }
+      .heading { font: 700 13px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .sub { font: 400 11.5px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .label { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #57606a; letter-spacing: 0.4px; }
+      .app { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .sdk { fill: #dafbe1; stroke: #2da44e; stroke-width: 1.6; }
+      .backend-inproc { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .backend-grpc { fill: #fff1e5; stroke: #bc4c00; stroke-width: 1.5; }
+      .arrow { stroke: #57606a; stroke-width: 1.8; fill: none; marker-end: url(#arr); }
+    </style>
+    <marker id="arr" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#57606a" />
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="718" height="328" rx="12" class="canvas" />
+
+  <!-- Row 1: Your Application -->
+  <text x="28" y="28" class="label">YOUR APPLICATION (.NET 10)</text>
+  <rect x="28" y="38" width="664" height="54" rx="8" class="app" />
+  <text x="360" y="62" text-anchor="middle" class="heading">Orchestrations, Activities, Entities, and Client Calls</text>
+  <text x="360" y="80" text-anchor="middle" class="sub">Write ordinary C# async code. No backend or transport coupling.</text>
+
+  <line x1="360" y1="92" x2="360" y2="122" class="arrow" />
+
+  <!-- Row 2: Core SDK -->
+  <text x="28" y="118" class="label">DURABLE TASK .NET SDK</text>
+  <rect x="28" y="126" width="664" height="62" rx="8" class="sdk" />
+  <text x="360" y="152" text-anchor="middle" class="heading">Abstractions  ·  Client  ·  Worker (Native Replay Engine)</text>
+  <text x="360" y="172" text-anchor="middle" class="sub">Immutable .NET history and action types. Zero DurableTask.Core, Protobuf, or gRPC.</text>
+
+  <line x1="140" y1="188" x2="140" y2="226" class="arrow" />
+  <line x1="360" y1="188" x2="360" y2="226" class="arrow" />
+  <line x1="580" y1="188" x2="580" y2="226" class="arrow" />
+
+  <!-- Row 3: Backends -->
+  <text x="28" y="220" class="label">CHOOSE A BACKEND</text>
+
+  <rect x="28" y="230" width="210" height="76" rx="8" class="backend-inproc" />
+  <text x="133" y="256" text-anchor="middle" class="heading">Azure Blob Storage</text>
+  <text x="133" y="275" text-anchor="middle" class="sub">In-process, blobs only</text>
+  <text x="133" y="292" text-anchor="middle" class="sub">Low-latency API workflows</text>
+
+  <rect x="255" y="230" width="210" height="76" rx="8" class="backend-inproc" />
+  <text x="360" y="256" text-anchor="middle" class="heading">In-Memory / Custom</text>
+  <text x="360" y="275" text-anchor="middle" class="sub">In-process, zero gRPC</text>
+  <text x="360" y="292" text-anchor="middle" class="sub">Fast tests or custom stores</text>
+
+  <rect x="482" y="230" width="210" height="76" rx="8" class="backend-grpc" />
+  <text x="587" y="256" text-anchor="middle" class="heading">gRPC / Azure Managed</text>
+  <text x="587" y="275" text-anchor="middle" class="sub">Remote sidecar or DTS</text>
+  <text x="587" y="292" text-anchor="middle" class="sub">Multi-worker scale-out</text>
+</svg>

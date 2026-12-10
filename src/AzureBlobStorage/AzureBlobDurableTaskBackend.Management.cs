@@ -28,47 +28,37 @@ public sealed partial class AzureBlobDurableTaskBackend
         TraceContext? parentTraceContext,
         CancellationToken cancellationToken)
     {
+        BlobNaming.ValidateInstanceId(instanceId);
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
 
+        int partitionId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
+        if (this.TryGetOwnedReadyPartition(partitionId, out OwnedPartitionState partition))
+        {
+            return await this.CreateOrchestrationLocalOwnedAsync(
+                partition,
+                name,
+                version,
+                instanceId,
+                serializedInput,
+                tags,
+                scheduledStartTime,
+                dedupeStatuses,
+                parentInstance,
+                parentTraceContext,
+                sourceMessageId: null,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Cold client or non-owning worker (R07):
+        // - For a brand-new ID: write per-execution active marker first (ifNoneMatch: true), create Pending blob
+        //   atomically (ifNoneMatch: true) so GetInstanceAsync immediately sees Pending, and enqueue start inbox message.
+        // - If instances/{id} ALREADY exists: NEVER mutate instances/{id} or active/ directly without holding the
+        //   partition lease; perform a read-only dedupe check and route through inbox/pNNN/ to the partition owner.
         DateTimeOffset now = this.UtcNow();
         string executionId = Guid.NewGuid().ToString("N");
         string normalizedVersion = version ?? string.Empty;
-        string instanceBlobName = BlobNaming.InstanceBlobName(instanceId);
-        string activeBlobName = BlobNaming.ActiveBlobName(instanceId);
-
-        Dictionary<string, string> pendingMetadata = BlobNaming.CreateBlobMetadata(
-            instanceId,
-            name,
-            normalizedVersion,
-            executionId,
-            OrchestrationRuntimeStatus.Pending,
-            now,
-            now,
-            tags);
-
-        string? leasedId = null;
-        bool createdFresh = false;
-
-        try
-        {
-            await this.store.CreateAppendBlobAsync(
-                instanceBlobName,
-                pendingMetadata,
-                leaseId: null,
-                ifNoneMatch: true,
-                cancellationToken).ConfigureAwait(false);
-            createdFresh = true;
-        }
-        catch (BlobAlreadyExistsException)
-        {
-            // Instance blob already exists: check deduplication rules and reset under lease if permitted.
-            leasedId = await this.ValidateDedupeAndResetExistingAsync(
-                instanceId,
-                instanceBlobName,
-                pendingMetadata,
-                dedupeStatuses,
-                cancellationToken).ConfigureAwait(false);
-        }
+        string instanceBlobName = this.GetInstanceBlobName(instanceId);
+        string activeBlobName = BlobNaming.ActiveBlobName(partitionId, instanceId, executionId);
 
         ExecutionStartedEvent startedEvent = new(
             EventId: -1,
@@ -85,43 +75,316 @@ public sealed partial class AzureBlobDurableTaskBackend
         ActiveMarkerPayload seedPayload = new(
             ExecutionId: executionId,
             PendingStart: startedEvent,
-            CarryoverEvents: null,
-            IsContinueAsNewSeed: false);
+            CarryoverEvents: null);
         ReadOnlyMemory<byte> seedBytes = NdjsonHistoryLogSerializer.SerializeActiveMarker(seedPayload);
 
-        WorkerRuntimeContext? runtime = Volatile.Read(ref this.workerContext);
-        if (runtime is null)
+        string messageId = $"start-{executionId}";
+        InboxMessagePayload payload = new(
+            MessageId: messageId,
+            Kind: MessageKinds.StartOrchestration,
+            TargetInstanceId: instanceId,
+            StartEvent: startedEvent,
+            DedupeStatuses: dedupeStatuses is not null ? [.. dedupeStatuses] : null);
+        ReadOnlyMemory<byte> inboxBytes = NdjsonHistoryLogSerializer.SerializeInboxMessage(payload);
+
+        // T10: Reject oversized cold-client markers/messages before writing them so workers never enter a poison-blob retry loop.
+        if (seedBytes.Length > this.options.MaxHistoryBlobSizeBytes
+            || inboxBytes.Length > this.options.MaxHistoryBlobSizeBytes)
         {
-            // Cold / client-only scheduling: persist active/{id} seed and release any reset lease so a worker picks it up.
-            await this.store.UploadBlockBlobAsync(activeBlobName, seedBytes, metadata: null, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (leasedId is not null)
-            {
-                await this.store.ReleaseLeaseAsync(instanceBlobName, leasedId, cancellationToken).ConfigureAwait(false);
-            }
-
-            return instanceId;
+            throw new ArgumentException(
+                $"Serialized start payload for instance '{instanceId}' ({Math.Max(seedBytes.Length, inboxBytes.Length)} bytes) " +
+                $"exceeds MaxHistoryBlobSizeBytes ({this.options.MaxHistoryBlobSizeBytes} bytes).",
+                nameof(serializedInput));
         }
 
-        // Hot in-process path: write active/{id} crash-recovery seed and acquire lease in parallel.
-        Task uploadActiveTask = this.store.UploadBlockBlobAsync(activeBlobName, seedBytes, metadata: null, cancellationToken);
-        Task<string?> acquireLeaseTask = leasedId is not null
-            ? Task.FromResult<string?>(leasedId)
-            : this.store.TryAcquireLeaseAsync(instanceBlobName, this.options.LeaseDuration, proposedLeaseId: null, cancellationToken);
+        Dictionary<string, string> pendingMetadata = BlobNaming.CreateBlobMetadata(
+            instanceId,
+            name,
+            normalizedVersion,
+            executionId,
+            OrchestrationRuntimeStatus.Pending,
+            now,
+            now,
+            tags);
 
-        await Task.WhenAll(uploadActiveTask, acquireLeaseTask).ConfigureAwait(false);
-        string? leaseId = acquireLeaseTask.Result;
+        // W07: Upload inbox start command FIRST so even if concurrent recovery cleans up the active marker between
+        // active upload and CreateAppendBlobAsync, the partition owner still receives and adopts the pending start!
+        string inboxBlobName = BlobNaming.InboxBlobName(partitionId, now, MessageKinds.StartOrchestration, executionId);
+        string inboxETag = await this.store.UploadBlockBlobAsync(
+            inboxBlobName,
+            inboxBytes,
+            metadata: null,
+            ifNoneMatch: false,
+            cancellationToken).ConfigureAwait(false);
 
-        if (leaseId is null)
+        string activeETag = await this.store.UploadBlockBlobAsync(
+            activeBlobName,
+            seedBytes,
+            metadata: null,
+            ifNoneMatch: true,
+            cancellationToken).ConfigureAwait(false);
+
+        try
         {
-            // Another process acquired the lease concurrently; active/{id} is written so recovery will handle it.
-            this.pendingRecoveryRetries[instanceId] = 0;
-            return instanceId;
+            await this.store.CreateAppendBlobAsync(
+                instanceBlobName,
+                pendingMetadata,
+                expectedETag: null,
+                ifNoneMatch: true,
+                cancellationToken,
+                contentType: this.instanceBlobContentType).ConfigureAwait(false);
+        }
+        catch (BlobAlreadyExistsException)
+        {
+            // Blob already exists: remove our unused per-execution marker and check deduplication read-only.
+            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeETag, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            BlobPropertiesData? existingProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
+                .ConfigureAwait(false);
+            if (existingProps is not null
+                && BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary)
+                && ShouldDedupe(existingSummary.Status, dedupeStatuses))
+            {
+                await this.store.DeleteBlobIfExistsAsync(inboxBlobName, leaseId: null, expectedETag: inboxETag, CancellationToken.None)
+                    .ConfigureAwait(false);
+                throw new OrchestrationAlreadyExistsException(
+                    $"An orchestration instance with ID '{instanceId}' already exists with status '{existingSummary.Status}'.");
+            }
+        }
+
+        return instanceId;
+    }
+
+    internal async Task<string> CreateOrchestrationLocalOwnedAsync(
+        OwnedPartitionState partition,
+        string name,
+        string? version,
+        string instanceId,
+        string? serializedInput,
+        IReadOnlyDictionary<string, string>? tags,
+        DateTimeOffset? scheduledStartTime,
+        IReadOnlyCollection<OrchestrationRuntimeStatus>? dedupeStatuses,
+        ParentInstanceInfo? parentInstance,
+        TraceContext? parentTraceContext,
+        string? sourceMessageId,
+        CancellationToken cancellationToken,
+        string? preassignedExecutionId = null,
+        bool isInboxRedelivery = false,
+        DateTimeOffset? originalTimestamp = null)
+    {
+        DateTimeOffset now = this.UtcNow();
+        DateTimeOffset eventTimestamp = originalTimestamp ?? now;
+        string executionId = !string.IsNullOrEmpty(preassignedExecutionId)
+            ? preassignedExecutionId
+            : Guid.NewGuid().ToString("N");
+        string normalizedVersion = version ?? string.Empty;
+        string instanceBlobName = this.GetInstanceBlobName(instanceId);
+        string activeBlobName = BlobNaming.ActiveBlobName(partition.PartitionId, instanceId, executionId);
+
+        bool isDelayedStart = scheduledStartTime is { } startAtCheck && startAtCheck > now;
+        OrchestrationRuntimeStatus initialStatus = isDelayedStart
+            ? OrchestrationRuntimeStatus.Pending
+            : OrchestrationRuntimeStatus.Running;
+
+        Dictionary<string, string> initialMetadata = BlobNaming.CreateBlobMetadata(
+            instanceId,
+            name,
+            normalizedVersion,
+            executionId,
+            initialStatus,
+            now,
+            now,
+            tags,
+            partition.Epoch);
+
+        ExecutionStartedEvent startedEvent = new(
+            EventId: -1,
+            Timestamp: eventTimestamp,
+            Name: name,
+            Version: normalizedVersion,
+            Input: serializedInput,
+            OrchestrationInstance: new OrchestrationInstance(instanceId, executionId),
+            ParentInstance: parentInstance,
+            ScheduledStartTimestamp: scheduledStartTime,
+            ParentTraceContext: parentTraceContext,
+            Tags: tags);
+
+        ActiveMarkerPayload seedPayload = new(
+            ExecutionId: executionId,
+            PendingStart: startedEvent,
+            CarryoverEvents: null);
+        ReadOnlyMemory<byte> seedBytes = NdjsonHistoryLogSerializer.SerializeActiveMarker(seedPayload);
+
+        // W03: Validate active marker size against MaxHistoryBlobSizeBytes before uploading (especially critical for
+        // delayed starts, which return immediately and rely on marker download during crash recovery).
+        if (seedBytes.Length > this.options.MaxHistoryBlobSizeBytes)
+        {
+            throw new ArgumentException(
+                $"Serialized start marker for instance '{instanceId}' ({seedBytes.Length} bytes) " +
+                $"exceeds MaxHistoryBlobSizeBytes ({this.options.MaxHistoryBlobSizeBytes} bytes).",
+                nameof(serializedInput));
+        }
+
+        // R01: Per-execution active marker path prevents two creators or generations from clobbering each other's markers.
+        string? activeBlobETag = null;
+        bool createdActiveMarker = false;
+        try
+        {
+            activeBlobETag = await this.store.UploadBlockBlobAsync(
+                activeBlobName,
+                seedBytes,
+                metadata: null,
+                ifNoneMatch: true,
+                cancellationToken).ConfigureAwait(false);
+            createdActiveMarker = true;
+        }
+        catch (BlobAlreadyExistsException)
+        {
+            // Same executionId marker already exists (for example, created by cold client before inbox delivery).
+            BlobPropertiesData? markerProps = await this.store.GetPropertiesAsync(activeBlobName, cancellationToken)
+                .ConfigureAwait(false);
+            activeBlobETag = markerProps?.ETag;
+        }
+
+        BlobWriteResult writeResult;
+        try
+        {
+            writeResult = await this.store.CreateAppendBlobAsync(
+                instanceBlobName,
+                initialMetadata,
+                expectedETag: null,
+                ifNoneMatch: true,
+                cancellationToken,
+                contentType: this.instanceBlobContentType).ConfigureAwait(false);
+        }
+        catch (BlobAlreadyExistsException)
+        {
+            // W01: Always check whether the existing blob already belongs to THIS executionId (for example, after an
+            // Azure SDK retry on a dropped response turned a committed CreateAppendBlob into HTTP 412) BEFORE treating
+            // it as a collision or deleting our active marker!
+            if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? existingActive)
+                && !existingActive.IsFenced
+                && string.Equals(existingActive.ExecutionId, executionId, StringComparison.Ordinal))
+            {
+                if (createdActiveMarker && !string.Equals(existingActive.ActiveBlobETag, activeBlobETag, StringComparison.Ordinal))
+                {
+                    await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+
+                return instanceId;
+            }
+
+            BlobPropertiesData? existingProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
+                .ConfigureAwait(false);
+            if (existingProps is not null
+                && BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary))
+            {
+                if (string.Equals(existingSummary.ExecutionId, executionId, StringComparison.Ordinal))
+                {
+                    if (existingProps.ContentLength > 0)
+                    {
+                        if (createdActiveMarker)
+                        {
+                            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+
+                        return instanceId;
+                    }
+
+                    string adoptedETag = await this.store.SetMetadataAsync(
+                        instanceBlobName,
+                        initialMetadata,
+                        leaseId: null,
+                        expectedETag: existingProps.ETag,
+                        cancellationToken).ConfigureAwait(false);
+                    writeResult = new BlobWriteResult(adoptedETag, 0, 0);
+                    goto ProceedWithStart;
+                }
+
+                // U09: Always verify exact ParentInstance identity before treating an existing child as a replay
+                // (never short-circuit on CreatedAt timestamp, which could mask an unrelated colliding instance!).
+                if (!string.IsNullOrEmpty(preassignedExecutionId) && isInboxRedelivery && parentInstance is not null)
+                {
+                    bool alreadyBelongsToParent = false;
+                    if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? liveChild)
+                        && !liveChild.IsFenced
+                        && IsSameParent(liveChild.ParentInstance, parentInstance))
+                    {
+                        alreadyBelongsToParent = true;
+                    }
+                    else
+                    {
+                        BlobDownloadData? existingBlob = await this.store
+                            .DownloadAsync(instanceBlobName, this.options.MaxHistoryBlobSizeBytes, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (existingBlob is not null)
+                        {
+                            ReconstructedLogState existingLog = ReconstructFromBatches(
+                                this.serializer.Deserialize(existingBlob.Content, out _));
+                            ParentInstanceInfo? existingParent = existingLog.ExecutionStarted?.ParentInstance;
+                            if (existingParent is null && !string.IsNullOrEmpty(existingSummary.ExecutionId))
+                            {
+                                BlobDownloadData? existingMarker = await this.store.DownloadAsync(
+                                    BlobNaming.ActiveBlobName(partition.PartitionId, instanceId, existingSummary.ExecutionId),
+                                    this.options.MaxHistoryBlobSizeBytes,
+                                    cancellationToken).ConfigureAwait(false);
+                                existingParent = existingMarker is not null
+                                    ? NdjsonHistoryLogSerializer.DeserializeActiveMarker(existingMarker.Content)?.PendingStart?.ParentInstance
+                                    : null;
+                            }
+
+                            alreadyBelongsToParent = IsSameParent(existingParent, parentInstance);
+                        }
+                    }
+
+                    if (alreadyBelongsToParent)
+                    {
+                        if (createdActiveMarker)
+                        {
+                            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+
+                        return instanceId;
+                    }
+                }
+            }
+
+            try
+            {
+                writeResult = await this.ValidateDedupeAndResetExistingAsync(
+                    instanceId,
+                    instanceBlobName,
+                    initialMetadata,
+                    dedupeStatuses,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (createdActiveMarker)
+                {
+                    await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+
+                throw;
+            }
+        }
+
+    ProceedWithStart:
+        if (partition.IsFenced)
+        {
+            throw new BlobLeaseFencedException($"Partition {partition.PartitionId} was fenced while starting '{instanceId}'.");
         }
 
         ActiveInstanceState state = new(
+            partition.PartitionId,
+            partition.Epoch,
             instanceId,
+            instanceBlobName,
             name,
             normalizedVersion,
             executionId,
@@ -130,28 +393,43 @@ public sealed partial class AzureBlobDurableTaskBackend
             parentInstance,
             createdAt: now,
             lastUpdatedAt: now,
-            status: OrchestrationRuntimeStatus.Pending,
-            leaseId: leaseId,
-            appendOffset: 0);
+            status: initialStatus,
+            etag: writeResult.ETag,
+            appendOffset: 0,
+            committedBlockCount: 0,
+            activeBlobETag: activeBlobETag,
+            initialCommittedStatus: OrchestrationRuntimeStatus.Pending);
 
-        // Replace any stale terminal or fenced entry.
         this.activeInstances[instanceId] = state;
-        this.StartLeaseRenewal(state);
 
-        if (scheduledStartTime is { } startAt && startAt > now)
+        // R05: Re-check partition fencing after insertion to prevent post-fence leaks into activeInstances.
+        if (partition.IsFenced)
+        {
+            this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(instanceId, state));
+            state.MarkFenced();
+            throw new BlobLeaseFencedException($"Partition {partition.PartitionId} was fenced during registration of '{instanceId}'.");
+        }
+
+        if (isDelayedStart && scheduledStartTime is { } startAt)
         {
             this.ScheduleDelayedStart(state, executionId, startAt, startedEvent, carryoverEvents: null, additionalInputs: null);
             return instanceId;
         }
 
-        // Coalesced Turn 1: execute Turn 1 directly and commit ExecutionStarted + Turn 1 decisions in ONE AppendBlockAsync.
+        // Execute Turn 1 in memory immediately (dispatching Activity 1 concurrently!) and await Turn 1's
+        // background AppendBlock persistence barrier so ScheduleNew never returns before durability.
+        TaskCompletionSource turn1Persisted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         await state.TurnGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (createdFresh || state.AppendOffset == 0)
+            if (state.AppendOffset == 0 && !state.IsFenced)
             {
-                List<PendingInboxItem> turn1Items = [new PendingInboxItem(startedEvent)];
+                List<PendingInboxItem> turn1Items = [new PendingInboxItem(startedEvent, turn1Persisted, MessageId: sourceMessageId)];
                 await this.ExecuteAndCommitTurnLockedAsync(state, turn1Items, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                turn1Persisted.TrySetResult();
             }
         }
         finally
@@ -159,91 +437,116 @@ public sealed partial class AzureBlobDurableTaskBackend
             state.TurnGate.Release();
         }
 
-        // If any events arrived during Turn 1 (e.g., fast activity completion), drain them.
         this.TriggerTurnLoop(state);
+        await turn1Persisted.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         return instanceId;
     }
 
-    async Task<string> ValidateDedupeAndResetExistingAsync(
+    async Task<BlobWriteResult> ValidateDedupeAndResetExistingAsync(
         string instanceId,
         string instanceBlobName,
-        Dictionary<string, string> pendingMetadata,
+        Dictionary<string, string> initialMetadata,
         IReadOnlyCollection<OrchestrationRuntimeStatus>? dedupeStatuses,
         CancellationToken cancellationToken)
     {
-        OrchestrationRuntimeStatus existingStatus;
-        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? ownedState) && !ownedState.IsFenced)
+        while (true)
         {
-            existingStatus = ownedState.Status;
-        }
-        else
-        {
-            BlobPropertiesData? existingProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
-                .ConfigureAwait(false);
-            if (existingProps is null)
+            OrchestrationRuntimeStatus existingStatus;
+            string? expectedETag = null;
+            if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? ownedState) && !ownedState.IsFenced)
             {
-                // Race: deleted concurrently; create fresh and acquire lease.
-                await this.store.CreateAppendBlobAsync(
-                    instanceBlobName,
-                    pendingMetadata,
-                    leaseId: null,
-                    ifNoneMatch: false,
-                    cancellationToken).ConfigureAwait(false);
-                string? newLease = await this.store
-                    .TryAcquireLeaseAsync(instanceBlobName, this.options.LeaseDuration, proposedLeaseId: null, cancellationToken)
+                // U07: Read durable CommittedStatus (never speculative Status) so uncommitted terminal runs are not overwritten.
+                existingStatus = ownedState.CommittedStatus;
+                expectedETag = ownedState.ETag;
+            }
+            else
+            {
+                BlobPropertiesData? existingProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
                     .ConfigureAwait(false);
-                return newLease ?? throw new OrchestrationAlreadyExistsException(
-                    $"An orchestration instance with ID '{instanceId}' is currently leased by another process.");
+                if (existingProps is null)
+                {
+                    try
+                    {
+                        return await this.store.CreateAppendBlobAsync(
+                            instanceBlobName,
+                            initialMetadata,
+                            expectedETag: null,
+                            ifNoneMatch: true,
+                            cancellationToken,
+                            contentType: this.instanceBlobContentType).ConfigureAwait(false);
+                    }
+                    catch (BlobAlreadyExistsException)
+                    {
+                        continue;
+                    }
+                }
+
+                existingStatus = BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? summary)
+                    ? summary.Status
+                    : OrchestrationRuntimeStatus.Running;
+                expectedETag = existingProps.ETag;
             }
 
-            existingStatus = BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? summary)
-                ? summary.Status
-                : OrchestrationRuntimeStatus.Running;
-        }
+            if (ShouldDedupe(existingStatus, dedupeStatuses))
+            {
+                throw new OrchestrationAlreadyExistsException(
+                    $"An orchestration instance with ID '{instanceId}' already exists with status '{existingStatus}'.");
+            }
 
-        if (ShouldDedupe(existingStatus, dedupeStatuses))
-        {
-            throw new OrchestrationAlreadyExistsException(
-                $"An orchestration instance with ID '{instanceId}' already exists with status '{existingStatus}'.");
-        }
+            if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? previousOwned) && !previousOwned.IsFenced)
+            {
+                // U07: Acquire TurnGate -> FlushGate before fencing and replacing so no in-flight flush races with reset.
+                await previousOwned.TurnGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await previousOwned.FlushGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        if (ShouldDedupe(previousOwned.CommittedStatus, dedupeStatuses))
+                        {
+                            throw new OrchestrationAlreadyExistsException(
+                                $"An orchestration instance with ID '{instanceId}' already exists with status '{previousOwned.CommittedStatus}'.");
+                        }
 
-        // Overwriting is permitted: reuse local lease if owned, otherwise acquire lease on the existing blob.
-        string? leaseId = null;
-        if (this.activeInstances.TryRemove(instanceId, out ActiveInstanceState? previousOwned))
-        {
-            await previousOwned.TurnGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(instanceId, previousOwned));
+                        expectedETag = previousOwned.ETag;
+                        previousOwned.MarkFenced();
+                        await previousOwned.DisposeSessionAndTimersAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        previousOwned.FlushGate.Release();
+                    }
+                }
+                finally
+                {
+                    previousOwned.TurnGate.Release();
+                }
+            }
+
             try
             {
-                await previousOwned.AwaitPendingMetadataAsync().ConfigureAwait(false);
-                leaseId = previousOwned.LeaseId;
-                previousOwned.MarkFenced();
-                await previousOwned.DisposeSessionAndTimersAsync().ConfigureAwait(false);
+                return await this.store.CreateAppendBlobAsync(
+                    instanceBlobName,
+                    initialMetadata,
+                    expectedETag: expectedETag,
+                    ifNoneMatch: false,
+                    cancellationToken,
+                    contentType: this.instanceBlobContentType).ConfigureAwait(false);
             }
-            finally
+            catch (BlobLeaseFencedException)
             {
-                previousOwned.TurnGate.Release();
+                continue;
             }
         }
-
-        leaseId ??= await this.store
-            .TryAcquireLeaseAsync(instanceBlobName, this.options.LeaseDuration, proposedLeaseId: null, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (leaseId is null)
-        {
-            throw new OrchestrationAlreadyExistsException(
-                $"An orchestration instance with ID '{instanceId}' is currently active and leased by another process.");
-        }
-
-        await this.store.CreateAppendBlobAsync(
-            instanceBlobName,
-            pendingMetadata,
-            leaseId,
-            ifNoneMatch: false,
-            cancellationToken).ConfigureAwait(false);
-
-        return leaseId;
     }
+
+    static bool IsSameParent(ParentInstanceInfo? left, ParentInstanceInfo? right)
+        => left is not null
+            && right is not null
+            && left.TaskScheduledId == right.TaskScheduledId
+            && string.Equals(left.OrchestrationInstance?.InstanceId, right.OrchestrationInstance?.InstanceId, StringComparison.Ordinal)
+            && string.Equals(left.OrchestrationInstance?.ExecutionId, right.OrchestrationInstance?.ExecutionId, StringComparison.Ordinal);
 
     static bool ShouldDedupe(
         OrchestrationRuntimeStatus existingStatus,
@@ -265,22 +568,40 @@ public sealed partial class AzureBlobDurableTaskBackend
     {
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
         EventRaisedEvent raisedEvent = new(-1, this.UtcNow(), eventName, serializedPayload);
-
-        if (await this.TryEnqueueHotEventAsync(instanceId, raisedEvent, requireMetadataSync: false, cancellationToken)
-            .ConfigureAwait(false))
-        {
-            return;
-        }
-
-        await this.AppendColdUnprocessedEventAsync(instanceId, raisedEvent, cancellationToken).ConfigureAwait(false);
+        await this.RouteControlMessageAsync(
+            instanceId,
+            targetExecutionId: null,
+            MessageKinds.RaiseEvent,
+            raisedEvent,
+            requireMetadataSync: false,
+            recursive: false,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task TerminateInstanceCoreAsync(
+    internal Task TerminateInstanceCoreAsync(
         string instanceId,
         string? serializedOutput,
         bool recursive,
         CancellationToken cancellationToken)
+        => this.TerminateInstanceCoreAsync(
+            instanceId,
+            serializedOutput,
+            recursive,
+            visited: new HashSet<string>(StringComparer.Ordinal),
+            cancellationToken);
+
+    async Task TerminateInstanceCoreAsync(
+        string instanceId,
+        string? serializedOutput,
+        bool recursive,
+        HashSet<string> visited,
+        CancellationToken cancellationToken)
     {
+        if (!visited.Add(instanceId))
+        {
+            return;
+        }
+
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
 
         IReadOnlyCollection<string>? childrenToTerminate = null;
@@ -290,18 +611,20 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         ExecutionTerminatedEvent terminatedEvent = new(-1, this.UtcNow(), serializedOutput, recursive);
-        if (!await this.TryEnqueueHotEventAsync(instanceId, terminatedEvent, requireMetadataSync: true, cancellationToken)
-            .ConfigureAwait(false))
-        {
-            await this.AppendColdUnprocessedEventAsync(instanceId, terminatedEvent, cancellationToken)
-                .ConfigureAwait(false);
-        }
+        await this.RouteControlMessageAsync(
+            instanceId,
+            targetExecutionId: null,
+            MessageKinds.Terminate,
+            terminatedEvent,
+            requireMetadataSync: true,
+            recursive,
+            cancellationToken).ConfigureAwait(false);
 
         if (childrenToTerminate is { Count: > 0 })
         {
             foreach (string childId in childrenToTerminate)
             {
-                await this.TerminateInstanceCoreAsync(childId, serializedOutput, recursive: true, cancellationToken)
+                await this.TerminateInstanceCoreAsync(childId, serializedOutput, recursive: true, visited, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -314,14 +637,14 @@ public sealed partial class AzureBlobDurableTaskBackend
     {
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
         ExecutionSuspendedEvent suspendedEvent = new(-1, this.UtcNow(), reason);
-
-        if (await this.TryEnqueueHotEventAsync(instanceId, suspendedEvent, requireMetadataSync: true, cancellationToken)
-            .ConfigureAwait(false))
-        {
-            return;
-        }
-
-        await this.AppendColdUnprocessedEventAsync(instanceId, suspendedEvent, cancellationToken).ConfigureAwait(false);
+        await this.RouteControlMessageAsync(
+            instanceId,
+            targetExecutionId: null,
+            MessageKinds.Suspend,
+            suspendedEvent,
+            requireMetadataSync: true,
+            recursive: false,
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal async Task ResumeInstanceCoreAsync(
@@ -331,111 +654,258 @@ public sealed partial class AzureBlobDurableTaskBackend
     {
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
         ExecutionResumedEvent resumedEvent = new(-1, this.UtcNow(), reason);
+        await this.RouteControlMessageAsync(
+            instanceId,
+            targetExecutionId: null,
+            MessageKinds.Resume,
+            resumedEvent,
+            requireMetadataSync: true,
+            recursive: false,
+            cancellationToken).ConfigureAwait(false);
+    }
 
-        if (await this.TryEnqueueHotEventAsync(instanceId, resumedEvent, requireMetadataSync: true, cancellationToken)
-            .ConfigureAwait(false))
+    async Task RouteControlMessageAsync(
+        string instanceId,
+        string? targetExecutionId,
+        string kind,
+        HistoryEvent historyEvent,
+        bool requireMetadataSync,
+        bool recursive,
+        CancellationToken cancellationToken)
+    {
+        int partitionId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
+        if (this.TryGetOwnedReadyPartition(partitionId, out OwnedPartitionState partition))
         {
+            await this.DeliverMessageToOwnedPartitionInstanceAsync(
+                partition,
+                instanceId,
+                targetExecutionId,
+                historyEvent,
+                messageId: null,
+                requireMetadataSync,
+                recursive,
+                cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await this.AppendColdUnprocessedEventAsync(instanceId, resumedEvent, cancellationToken).ConfigureAwait(false);
+        // Cross-worker or cold-client path (R12): timestamp-first filename preserves chronological Suspend/Resume ordering.
+        DateTimeOffset now = this.UtcNow();
+        string uniqueSuffix = Guid.NewGuid().ToString("N");
+        string messageId = $"{now.UtcTicks:D19}-{kind}-{uniqueSuffix}";
+        InboxMessagePayload payload = new(
+            MessageId: messageId,
+            Kind: kind,
+            TargetInstanceId: instanceId,
+            TargetExecutionId: targetExecutionId,
+            Event: historyEvent,
+            Recursive: recursive);
+
+        ReadOnlyMemory<byte> inboxBytes = NdjsonHistoryLogSerializer.SerializeInboxMessage(payload);
+        if (inboxBytes.Length > this.options.MaxHistoryBlobSizeBytes)
+        {
+            throw new ArgumentException(
+                $"Serialized inbox command '{kind}' for instance '{instanceId}' ({inboxBytes.Length} bytes) " +
+                $"exceeds MaxHistoryBlobSizeBytes ({this.options.MaxHistoryBlobSizeBytes} bytes).");
+        }
+
+        await this.store.UploadBlockBlobAsync(
+            BlobNaming.InboxBlobName(partitionId, now, kind, uniqueSuffix),
+            inboxBytes,
+            metadata: null,
+            ifNoneMatch: false,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    async Task<bool> TryEnqueueHotEventAsync(
+    async Task DeliverMessageToOwnedPartitionInstanceAsync(
+        OwnedPartitionState partition,
         string instanceId,
+        string? targetExecutionId,
         HistoryEvent historyEvent,
+        string? messageId,
         bool requireMetadataSync,
+        bool recursive,
         CancellationToken cancellationToken)
     {
-        if (!this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? state))
+        if (partition.IsFenced || this.UtcNow() >= partition.LeaseExpiresAtUtc)
         {
-            return false;
+            throw new BlobLeaseFencedException($"Partition {partition.PartitionId} lease expired before delivering message to '{instanceId}'.");
+        }
+
+        if (!this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? state) || state.IsFenced)
+        {
+            // Fast-path check: never recover or mutate ETags for an already-terminal instance.
+            BlobPropertiesData? existingProps = await this.store
+                .GetPropertiesAsync(this.GetInstanceBlobName(instanceId), cancellationToken)
+                .ConfigureAwait(false);
+            if (existingProps is null
+                || (BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary)
+                    && IsTerminal(existingSummary.Status)))
+            {
+                return;
+            }
+
+            // Instance may be cold/unloaded in this partition; attempt to load it from storage.
+            bool loaded = await this.RecoverSingleInstanceInPartitionAsync(partition, instanceId, cancellationToken)
+                .ConfigureAwait(false);
+            if (partition.IsFenced || this.UtcNow() >= partition.LeaseExpiresAtUtc)
+            {
+                throw new BlobLeaseFencedException($"Partition {partition.PartitionId} lease expired while recovering '{instanceId}'.");
+            }
+
+            if (!loaded || !this.activeInstances.TryGetValue(instanceId, out state) || state.IsFenced)
+            {
+                // T05: Verify the instance is genuinely terminal/absent before allowing an inbox message to be deleted.
+                BlobPropertiesData? verifyProps = await this.store
+                    .GetPropertiesAsync(this.GetInstanceBlobName(instanceId), cancellationToken)
+                    .ConfigureAwait(false);
+                if (verifyProps is not null
+                    && (!BlobNaming.TryReadMetadataSummary(verifyProps.Metadata, out InstanceMetadataSummary? verifySummary)
+                        || !IsTerminal(verifySummary.Status)))
+                {
+                    throw new BlobLeaseFencedException($"Instance '{instanceId}' could not be loaded on partition {partition.PartitionId}; deferring inbox delivery.");
+                }
+
+                return;
+            }
         }
 
         TaskCompletionSource commitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool bufferedPreStart = false;
+        bool shouldStartPreStartFlushLoop = false;
+        bool awaitSpeculativeTerminal = false;
         lock (state.SyncRoot)
         {
             if (state.IsFenced)
             {
-                return false;
+                throw new BlobLeaseFencedException($"Instance '{instanceId}' was fenced before message delivery.");
+            }
+
+            // U06: Validate targetExecutionId inside SyncRoot so a concurrent ContinueAsNew generation switch cannot misroute it.
+            if (!string.IsNullOrEmpty(targetExecutionId)
+                && !string.Equals(state.ExecutionId, targetExecutionId, StringComparison.Ordinal))
+            {
+                return;
             }
 
             if (IsTerminal(state.Status))
             {
-                return true;
+                // T02: Never drop an inbox message on a speculative terminal status until terminal flush is durable!
+                if (state.CompletedTcs.Task.IsCompletedSuccessfully)
+                {
+                    return;
+                }
+
+                awaitSpeculativeTerminal = true;
+            }
+            else if (!string.IsNullOrEmpty(messageId) && state.ProcessedMessageIds.Contains(messageId))
+            {
+                return;
+            }
+            else if (historyEvent is SubOrchestrationInstanceCompletedEvent sc && HasSubOrchestrationCompletion(state, sc.TaskScheduledId))
+            {
+                return;
+            }
+            else if (historyEvent is SubOrchestrationInstanceFailedEvent sf && HasSubOrchestrationCompletion(state, sf.TaskScheduledId))
+            {
+                return;
+            }
+            else
+            {
+                PendingInboxItem item = new(historyEvent, commitTcs, requireMetadataSync, messageId);
+                if (state.IsAwaitingScheduledStart)
+                {
+                    if (historyEvent is ExecutionTerminatedEvent && state.PendingScheduledStart is { } pendingStart)
+                    {
+                        state.IsAwaitingScheduledStart = false;
+                        state.PendingScheduledStart = null;
+                        state.CancelScheduledTimers();
+                        state.Inbox.Enqueue(new PendingInboxItem(pendingStart));
+                        foreach (PendingInboxItem buffered in state.PreStartBuffer)
+                        {
+                            state.Inbox.Enqueue(buffered);
+                        }
+
+                        state.PreStartBuffer.Clear();
+                        state.Inbox.Enqueue(item);
+                    }
+                    else
+                    {
+                        // T08: Record MessageId, buffer the pre-start event, AND enqueue its unprocessed-input flush
+                        // atomically under SyncRoot so it ALWAYS precedes Turn 1 and deduplicates live redeliveries!
+                        if (!string.IsNullOrEmpty(messageId))
+                        {
+                            state.RecordProcessedMessageId(messageId);
+                        }
+
+                        state.PreStartBuffer.Add(new PendingInboxItem(historyEvent, CommitTcs: null, requireMetadataSync, MessageId: null));
+
+                        HistoryLogBatch preStartBatch = new([historyEvent], IsUnprocessedInput: true)
+                        {
+                            ProcessedMessageIds = !string.IsNullOrEmpty(messageId) ? [messageId] : null,
+                        };
+                        ReadOnlyMemory<byte> preStartBytes = this.serializer.Serialize(preStartBatch);
+                        int preStartBlocks = Math.Max(1, (preStartBytes.Length + this.options.MaxAppendBlockSizeBytes - 1) / this.options.MaxAppendBlockSizeBytes);
+                        PendingFlushRecord preStartFlush = new(
+                            Batch: preStartBatch,
+                            SerializedBytes: preStartBytes,
+                            EstimatedBlocks: preStartBlocks,
+                            Waiters: [commitTcs],
+                            OutboxMessages: [],
+                            StatusAfterTurn: OrchestrationRuntimeStatus.Pending,
+                            RequireMetadataSync: false,
+                            IsTerminal: false,
+                            CommitTime: this.UtcNow());
+                        shouldStartPreStartFlushLoop = EnqueuePendingFlushLocked(state, preStartFlush);
+                        bufferedPreStart = true;
+                    }
+                }
+                else
+                {
+                    state.Inbox.Enqueue(item);
+                }
+            }
+        }
+
+        if (awaitSpeculativeTerminal)
+        {
+            try
+            {
+                await state.CompletedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new BlobLeaseFencedException($"Instance '{instanceId}' did not durably finalize; retry message delivery.", ex);
+            }
+        }
+
+        if (bufferedPreStart)
+        {
+            if (shouldStartPreStartFlushLoop)
+            {
+                _ = Task.Run(() => this.DrainInstanceFlushesAsync(state), CancellationToken.None);
             }
 
-            state.Inbox.Enqueue(new PendingInboxItem(historyEvent, commitTcs, requireMetadataSync));
+            await commitTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         this.TriggerTurnLoop(state);
+        await commitTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
 
-        try
+        if (recursive && historyEvent is ExecutionTerminatedEvent termEv)
         {
-            await commitTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return true;
-        }
-        catch (BlobLeaseFencedException)
-        {
-            return false;
-        }
-    }
-
-    async Task AppendColdUnprocessedEventAsync(
-        string instanceId,
-        HistoryEvent historyEvent,
-        CancellationToken cancellationToken)
-    {
-        string instanceBlobName = BlobNaming.InstanceBlobName(instanceId);
-        BlobPropertiesData? props = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
-            .ConfigureAwait(false);
-        if (props is null)
-        {
-            return;
-        }
-
-        if (BlobNaming.TryReadMetadataSummary(props.Metadata, out InstanceMetadataSummary? summary)
-            && IsTerminal(summary.Status))
-        {
-            return;
-        }
-
-        string? leaseId = await this.store
-            .TryAcquireLeaseAsync(instanceBlobName, this.options.LeaseDuration, proposedLeaseId: null, cancellationToken)
-            .ConfigureAwait(false);
-        if (leaseId is null)
-        {
-            return;
-        }
-
-        try
-        {
-            BlobPropertiesData? refreshedProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
+            IReadOnlyCollection<string> children = await this.GetChildInstanceIdsAsync(instanceId, cancellationToken)
                 .ConfigureAwait(false);
-            if (refreshedProps is null)
+            foreach (string childId in children)
             {
-                return;
+                await this.TerminateInstanceCoreAsync(childId, termEv.Input, recursive: true, cancellationToken)
+                    .ConfigureAwait(false);
             }
-
-            if (BlobNaming.TryReadMetadataSummary(refreshedProps.Metadata, out InstanceMetadataSummary? refreshedSummary)
-                && IsTerminal(refreshedSummary.Status))
-            {
-                return;
-            }
-
-            HistoryLogBatch batch = new([historyEvent], IsUnprocessedInput: true);
-            ReadOnlyMemory<byte> bytes = this.serializer.Serialize(batch);
-            await this.store.AppendBytesAsync(
-                instanceBlobName,
-                bytes,
-                leaseId,
-                refreshedProps.ContentLength,
-                this.options.MaxAppendBlockSizeBytes,
-                cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            await this.store.ReleaseLeaseAsync(instanceBlobName, leaseId, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -451,7 +921,7 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
-        string instanceBlobName = BlobNaming.InstanceBlobName(instanceId);
+        string instanceBlobName = this.GetInstanceBlobName(instanceId);
 
         if (!includeInputsAndOutputs)
         {
@@ -460,6 +930,32 @@ public sealed partial class AzureBlobDurableTaskBackend
             if (props is null || !BlobNaming.TryReadMetadataSummary(props.Metadata, out InstanceMetadataSummary? summary))
             {
                 return null;
+            }
+
+            // U17: If oversized tags were omitted from blob metadata, read full blob history so tags are not lost.
+            if (props.Metadata.ContainsKey("tagstrunc"))
+            {
+                OrchestrationMetadata? full = await this.ReadFullOrchestrationMetadataFromBlobAsync(
+                    instanceId,
+                    instanceBlobName,
+                    dataConverter,
+                    cancellationToken).ConfigureAwait(false);
+                if (full is not null)
+                {
+                    return new OrchestrationMetadata(full.Name, full.InstanceId)
+                    {
+                        RuntimeStatus = full.RuntimeStatus,
+                        CreatedAt = full.CreatedAt,
+                        LastUpdatedAt = full.LastUpdatedAt,
+                        Tags = full.Tags,
+                    };
+                }
+            }
+
+            // U16: A 0-byte append blob has not yet committed Turn 1; report Pending to cold readers until Turn 1 appends.
+            if (summary.Status == OrchestrationRuntimeStatus.Running && props.ContentLength == 0)
+            {
+                summary = summary with { Status = OrchestrationRuntimeStatus.Pending };
             }
 
             return summary.ToOrchestrationMetadata();
@@ -478,7 +974,8 @@ public sealed partial class AzureBlobDurableTaskBackend
         DataConverter dataConverter,
         CancellationToken cancellationToken)
     {
-        BlobDownloadData? download = await this.store.DownloadAsync(instanceBlobName, cancellationToken)
+        BlobDownloadData? download = await this.store
+            .DownloadAsync(instanceBlobName, this.options.MaxHistoryBlobSizeBytes, cancellationToken)
             .ConfigureAwait(false);
         if (download is null)
         {
@@ -490,11 +987,13 @@ public sealed partial class AzureBlobDurableTaskBackend
         ReconstructedLogState state = ReconstructFromBatches(batches);
 
         ExecutionStartedEvent? started = state.ExecutionStarted;
-        if (started is null)
+        if (started is null && summary is not null && !string.IsNullOrEmpty(summary.ExecutionId))
         {
-            // Pending instance whose Turn 1 has not committed yet: check active/{id} for serialized input.
+            // Pending instance whose Turn 1 has not committed yet: check active/pNNN/{id}/{execId} for serialized input.
+            int partId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
             BlobDownloadData? activeBlob = await this.store.DownloadAsync(
-                BlobNaming.ActiveBlobName(instanceId),
+                BlobNaming.ActiveBlobName(partId, instanceId, summary.ExecutionId),
+                this.options.MaxHistoryBlobSizeBytes,
                 cancellationToken).ConfigureAwait(false);
             ActiveMarkerPayload? activePayload = activeBlob is not null
                 ? NdjsonHistoryLogSerializer.DeserializeActiveMarker(activeBlob.Content)
@@ -503,8 +1002,12 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         string name = started?.Name ?? summary?.Name ?? string.Empty;
+        // V11: Report Pending for a 0-byte blob with no committed history even if metadata optimistically says Running.
+        OrchestrationRuntimeStatus fallbackStatus = summary?.Status == OrchestrationRuntimeStatus.Running && state.CommittedEvents.Count == 0
+            ? OrchestrationRuntimeStatus.Pending
+            : summary?.Status ?? OrchestrationRuntimeStatus.Pending;
         OrchestrationRuntimeStatus status = state.ExecutionCompleted?.OrchestrationStatus
-            ?? (state.IsSuspended ? OrchestrationRuntimeStatus.Suspended : (started is not null && state.CommittedEvents.Count > 0 ? OrchestrationRuntimeStatus.Running : summary?.Status ?? OrchestrationRuntimeStatus.Pending));
+            ?? (state.IsSuspended ? OrchestrationRuntimeStatus.Suspended : (started is not null && state.CommittedEvents.Count > 0 ? OrchestrationRuntimeStatus.Running : fallbackStatus));
         DateTimeOffset createdAt = summary?.CreatedAt ?? started?.Timestamp ?? default;
         DateTimeOffset lastUpdatedAt = state.ExecutionCompleted?.Timestamp
             ?? (state.CommittedEvents.Count > 0 ? state.CommittedEvents[^1].Timestamp : summary?.LastUpdatedAt ?? createdAt);
@@ -524,6 +1027,116 @@ public sealed partial class AzureBlobDurableTaskBackend
             SerializedCustomStatus = state.CustomStatus,
             FailureDetails = state.ExecutionCompleted?.FailureDetails,
         };
+    }
+
+    internal async Task<Page<OrchestrationMetadata>> QueryInstancesPageCoreAsync(
+        OrchestrationQuery? filter,
+        string? continuationToken,
+        int pageSize,
+        DataConverter dataConverter,
+        CancellationToken cancellationToken)
+    {
+        await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
+
+        bool includeIo = filter?.FetchInputsAndOutputs ?? false;
+        HashSet<OrchestrationRuntimeStatus>? statuses = filter?.Statuses is not null
+            ? [.. filter.Statuses]
+            : null;
+
+        string prefix = !string.IsNullOrEmpty(filter?.InstanceIdPrefix)
+            ? BlobNaming.InstancePrefixFilter(filter.InstanceIdPrefix)
+            : BlobNaming.InstancesPrefix;
+
+        List<OrchestrationMetadata> results = new(pageSize);
+        string? currentToken = continuationToken;
+
+        // Loop across storage pages only while the current filtered page is still empty and more storage pages exist.
+        while (true)
+        {
+            BlobListPageData blobPage = await this.store
+                .ListBlobsPageAsync(prefix, includeMetadata: true, currentToken, pageSize, cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (BlobListItemData item in blobPage.Items)
+            {
+                if (!BlobNaming.TryReadMetadataSummary(item.Metadata, out InstanceMetadataSummary? summary))
+                {
+                    continue;
+                }
+
+                OrchestrationMetadata? liveOverlay = null;
+                if (this.activeInstances.TryGetValue(summary.InstanceId, out ActiveInstanceState? owned) && !owned.IsFenced)
+                {
+                    liveOverlay = owned.ToOrchestrationMetadata(includeIo, dataConverter);
+                }
+
+                string effectiveId = liveOverlay?.InstanceId ?? summary.InstanceId;
+                OrchestrationRuntimeStatus effectiveStatus = liveOverlay?.RuntimeStatus ?? summary.Status;
+                DateTimeOffset effectiveCreatedAt = liveOverlay?.CreatedAt ?? summary.CreatedAt;
+
+                if (!string.IsNullOrEmpty(filter?.InstanceIdPrefix)
+                    && !effectiveId.StartsWith(filter.InstanceIdPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (filter?.CreatedFrom is { } from && effectiveCreatedAt < from)
+                {
+                    continue;
+                }
+
+                if (filter?.CreatedTo is { } to && effectiveCreatedAt > to)
+                {
+                    continue;
+                }
+
+                if (statuses is not null && !statuses.Contains(effectiveStatus))
+                {
+                    continue;
+                }
+
+                if (liveOverlay is not null)
+                {
+                    results.Add(liveOverlay);
+                }
+                else if (!includeIo && !item.Metadata.ContainsKey("tagstrunc"))
+                {
+                    results.Add(summary.ToOrchestrationMetadata());
+                }
+                else
+                {
+                    OrchestrationMetadata? full = await this.ReadFullOrchestrationMetadataFromBlobAsync(
+                        summary.InstanceId,
+                        item.Name,
+                        dataConverter,
+                        cancellationToken).ConfigureAwait(false);
+                    if (full is not null)
+                    {
+                        // W11: Re-check status filter against authoritative full history status before returning.
+                        if (statuses is not null && !statuses.Contains(full.RuntimeStatus))
+                        {
+                            continue;
+                        }
+
+                        results.Add(includeIo
+                            ? full
+                            : new OrchestrationMetadata(full.Name, full.InstanceId)
+                            {
+                                RuntimeStatus = full.RuntimeStatus,
+                                CreatedAt = full.CreatedAt,
+                                LastUpdatedAt = full.LastUpdatedAt,
+                                Tags = full.Tags,
+                            });
+                    }
+                }
+            }
+
+            currentToken = blobPage.ContinuationToken;
+            if (results.Count > 0 || string.IsNullOrEmpty(currentToken))
+            {
+                return new Page<OrchestrationMetadata>(results, currentToken);
+            }
+        }
     }
 
     internal async Task<IReadOnlyList<OrchestrationMetadata>> QueryInstancesCoreAsync(
@@ -590,7 +1203,7 @@ public sealed partial class AzureBlobDurableTaskBackend
             {
                 results.Add(liveOverlay);
             }
-            else if (!includeIo)
+            else if (!includeIo && !item.Metadata.ContainsKey("tagstrunc"))
             {
                 results.Add(summary.ToOrchestrationMetadata());
             }
@@ -603,7 +1216,21 @@ public sealed partial class AzureBlobDurableTaskBackend
                     cancellationToken).ConfigureAwait(false);
                 if (full is not null)
                 {
-                    results.Add(full);
+                    // W11: Re-check status filter against authoritative full history status before returning.
+                    if (statuses is not null && !statuses.Contains(full.RuntimeStatus))
+                    {
+                        continue;
+                    }
+
+                    results.Add(includeIo
+                        ? full
+                        : new OrchestrationMetadata(full.Name, full.InstanceId)
+                        {
+                            RuntimeStatus = full.RuntimeStatus,
+                            CreatedAt = full.CreatedAt,
+                            LastUpdatedAt = full.LastUpdatedAt,
+                            Tags = full.Tags,
+                        });
                 }
             }
         }
@@ -615,14 +1242,21 @@ public sealed partial class AzureBlobDurableTaskBackend
         string instanceId,
         CancellationToken cancellationToken)
     {
-        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned) && !owned.IsFenced)
+        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned) && !owned.IsFenced && !owned.IsEvicted)
         {
             await owned.TurnGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (!owned.IsFenced)
+                if (!owned.IsFenced && !owned.IsEvicted)
                 {
-                    return [.. owned.History];
+                    // U16: Return only the durably committed prefix of owned.History (never speculative uncommitted turns).
+                    int committedCount;
+                    lock (owned.SyncRoot)
+                    {
+                        committedCount = Math.Min(owned.CommittedHistoryCount, owned.History.Count);
+                    }
+
+                    return owned.History.GetRange(0, committedCount);
                 }
             }
             finally
@@ -633,7 +1267,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
         BlobDownloadData? download = await this.store
-            .DownloadAsync(BlobNaming.InstanceBlobName(instanceId), cancellationToken)
+            .DownloadAsync(this.GetInstanceBlobName(instanceId), this.options.MaxHistoryBlobSizeBytes, cancellationToken)
             .ConfigureAwait(false);
 
         if (download is null)
@@ -657,7 +1291,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned) && !owned.IsFenced)
             {
-                if (owned.Status != OrchestrationRuntimeStatus.Pending)
+                if (owned.CommittedStatus != OrchestrationRuntimeStatus.Pending)
                 {
                     return owned.ToOrchestrationMetadata(includeInputsAndOutputs, dataConverter);
                 }
@@ -665,7 +1299,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                 try
                 {
                     await owned.StartedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    if (!owned.IsFenced)
+                    if (!owned.IsFenced && owned.CommittedStatus != OrchestrationRuntimeStatus.Pending)
                     {
                         return owned.ToOrchestrationMetadata(includeInputsAndOutputs, dataConverter);
                     }
@@ -704,15 +1338,12 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned) && !owned.IsFenced)
             {
-                if (IsTerminal(owned.Status))
-                {
-                    return owned.ToOrchestrationMetadata(includeInputsAndOutputs, dataConverter);
-                }
-
+                // T02: Always await CompletedTcs (never shortcut on speculative owned.Status) so callers
+                // NEVER observe terminal completion before the terminal append and finalization are durable!
                 try
                 {
                     await owned.CompletedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    if (IsTerminal(owned.Status))
+                    if (IsTerminal(owned.CommittedStatus))
                     {
                         return owned.ToOrchestrationMetadata(includeInputsAndOutputs, dataConverter);
                     }
@@ -723,14 +1354,30 @@ public sealed partial class AzureBlobDurableTaskBackend
                 }
             }
 
+            // Poll lightweight blob metadata first to avoid downloading the entire append blob on every poll tick.
             OrchestrationMetadata? metadata = await this.GetInstanceCoreAsync(
                 instanceId,
-                includeInputsAndOutputs,
+                includeInputsAndOutputs: false,
                 dataConverter,
                 cancellationToken).ConfigureAwait(false);
 
             if (metadata is not null && metadata.IsCompleted)
             {
+                if (!includeInputsAndOutputs)
+                {
+                    return metadata;
+                }
+
+                OrchestrationMetadata? full = await this.GetInstanceCoreAsync(
+                    instanceId,
+                    includeInputsAndOutputs: true,
+                    dataConverter,
+                    cancellationToken).ConfigureAwait(false);
+                if (full is not null)
+                {
+                    return full;
+                }
+
                 return metadata;
             }
 
@@ -758,12 +1405,12 @@ public sealed partial class AzureBlobDurableTaskBackend
             version = owned.Version;
             input = owned.SerializedInput;
             tags = owned.Tags;
-            status = owned.Status;
+            status = owned.CommittedStatus;
         }
         else
         {
             BlobDownloadData? download = await this.store
-                .DownloadAsync(BlobNaming.InstanceBlobName(instanceId), cancellationToken)
+                .DownloadAsync(this.GetInstanceBlobName(instanceId), this.options.MaxHistoryBlobSizeBytes, cancellationToken)
                 .ConfigureAwait(false);
             if (download is null)
             {
@@ -774,10 +1421,11 @@ public sealed partial class AzureBlobDurableTaskBackend
             ReconstructedLogState state = ReconstructFromBatches(this.serializer.Deserialize(download.Content, out _));
             ExecutionStartedEvent? started = state.ExecutionStarted;
 
-            if (started is null)
+            if (started is null && summary is not null && !string.IsNullOrEmpty(summary.ExecutionId))
             {
+                int partId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
                 BlobDownloadData? activeBlob = await this.store
-                    .DownloadAsync(BlobNaming.ActiveBlobName(instanceId), cancellationToken)
+                    .DownloadAsync(BlobNaming.ActiveBlobName(partId, instanceId, summary.ExecutionId), this.options.MaxHistoryBlobSizeBytes, cancellationToken)
                     .ConfigureAwait(false);
                 started = activeBlob is not null
                     ? NdjsonHistoryLogSerializer.DeserializeActiveMarker(activeBlob.Content)?.PendingStart
@@ -806,27 +1454,43 @@ public sealed partial class AzureBlobDurableTaskBackend
             input,
             tags,
             scheduledStartTime: null,
-            dedupeStatuses: [],
+            dedupeStatuses: null,
             parentInstance: null,
             parentTraceContext: null,
             cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task<PurgeResult> PurgeInstanceCoreAsync(
+    internal Task<PurgeResult> PurgeInstanceCoreAsync(
         string instanceId,
         bool recursive,
         CancellationToken cancellationToken)
-    {
-        await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
+        => this.PurgeInstanceCoreAsync(
+            instanceId,
+            recursive,
+            visited: new HashSet<string>(StringComparer.Ordinal),
+            cancellationToken);
 
-        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned)
-            && !owned.IsFenced
-            && !IsTerminal(owned.Status))
+    async Task<PurgeResult> PurgeInstanceCoreAsync(
+        string instanceId,
+        bool recursive,
+        HashSet<string> visited,
+        CancellationToken cancellationToken)
+    {
+        if (!visited.Add(instanceId))
         {
             return new PurgeResult(0, isComplete: true);
         }
 
-        string instanceBlobName = BlobNaming.InstanceBlobName(instanceId);
+        await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
+
+        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? owned)
+            && !owned.IsFenced
+            && !owned.IsTerminalFinalized)
+        {
+            return new PurgeResult(0, isComplete: true);
+        }
+
+        string instanceBlobName = this.GetInstanceBlobName(instanceId);
         BlobPropertiesData? props = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
             .ConfigureAwait(false);
         if (props is null)
@@ -849,25 +1513,48 @@ public sealed partial class AzureBlobDurableTaskBackend
         bool deleted;
         try
         {
-            deleted = await this.store.DeleteBlobIfExistsAsync(instanceBlobName, leaseId: null, cancellationToken)
+            deleted = await this.store
+                .DeleteBlobIfExistsAsync(instanceBlobName, leaseId: null, expectedETag: props.ETag, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (BlobLeaseFencedException)
         {
-            // Instance is currently leased (non-terminal).
+            // Instance was modified concurrently (for example, recreated).
             return new PurgeResult(0, isComplete: true);
         }
 
-        await this.store.DeleteBlobIfExistsAsync(BlobNaming.ActiveBlobName(instanceId), leaseId: null, cancellationToken)
-            .ConfigureAwait(false);
-        this.activeInstances.TryRemove(instanceId, out _);
+        if (deleted)
+        {
+            string? purgedExecId = null;
+            if (BlobNaming.TryReadMetadataSummary(props.Metadata, out InstanceMetadataSummary? purgedSummary)
+                && !string.IsNullOrEmpty(purgedSummary.ExecutionId))
+            {
+                purgedExecId = purgedSummary.ExecutionId;
+                int partId = BlobNaming.GetPartitionId(instanceId, this.options.PartitionCount);
+                await this.store
+                    .DeleteBlobIfExistsAsync(
+                        BlobNaming.ActiveBlobName(partId, instanceId, purgedExecId),
+                        leaseId: null,
+                        expectedETag: null,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            // V04: Only remove from activeInstances if the current entry matches the purged execution (never evict a newly recreated execution!).
+            if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? currentOwned)
+                && (string.IsNullOrEmpty(purgedExecId)
+                    || string.Equals(currentOwned.ExecutionId, purgedExecId, StringComparison.Ordinal)))
+            {
+                this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(instanceId, currentOwned));
+            }
+        }
 
         int count = deleted ? 1 : 0;
         if (children is { Count: > 0 })
         {
             foreach (string childId in children)
             {
-                PurgeResult childResult = await this.PurgeInstanceCoreAsync(childId, recursive: true, cancellationToken)
+                PurgeResult childResult = await this.PurgeInstanceCoreAsync(childId, recursive: true, visited, cancellationToken)
                     .ConfigureAwait(false);
                 count += childResult.PurgedInstanceCount;
             }
@@ -944,7 +1631,7 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         BlobDownloadData? download = await this.store
-            .DownloadAsync(BlobNaming.InstanceBlobName(instanceId), cancellationToken)
+            .DownloadAsync(this.GetInstanceBlobName(instanceId), this.options.MaxHistoryBlobSizeBytes, cancellationToken)
             .ConfigureAwait(false);
         if (download is null)
         {

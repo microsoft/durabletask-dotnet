@@ -78,6 +78,13 @@ public sealed class AzureBlobDurableTaskWorker : DurableTaskWorker
     }
 
     /// <inheritdoc/>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
+        await this.backend.WaitForWorkerReadyAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await this.backend.StartWorkerAsync(

@@ -135,6 +135,79 @@ public class SerializationAndOptionsTests
         // Act 3: mid-log corruption without recovery marker must still throw InvalidDataException
         byte[] corruptMidLog = [.. line1, .. Encoding.UTF8.GetBytes("{corrupt\n"), .. line2];
         Assert.Throws<InvalidDataException>(() => NdjsonHistoryLogSerializer.Default.Deserialize(corruptMidLog, out _));
+
+        // Act 4: a complete JSON object whose newline was missing before recovery appended the abort marker
+        // must still be discarded as aborted when followed by {"aborted":true}.
+        byte[] line1NoNewline = line1[..^1];
+        byte[] abortedBoundary = [.. line1NoNewline, .. NdjsonHistoryLogSerializer.Default.GetTruncatedTailRecoveryMarker().ToArray(), .. line2];
+        IReadOnlyList<HistoryLogBatch> afterBoundary = NdjsonHistoryLogSerializer.Default.Deserialize(abortedBoundary, out bool boundaryTruncated);
+        Assert.False(boundaryTruncated);
+        Assert.Single(afterBoundary);
+        Assert.IsType<EventRaisedEvent>(afterBoundary[0].Events[1]);
+    }
+
+    [Fact]
+    public void BlobNaming_EncodesNonBmpUnicodeDistinctlyAndRejectsUnpairedSurrogates()
+    {
+        // Arrange
+        string id1 = "order-\U0001F600";
+        string id2 = "order-\U0001F525";
+        string trailingDotId = "abc.";
+        string jsonlId = "report.jsonl";
+
+        // Act
+        string blob1 = Storage.BlobNaming.InstanceBlobName(id1);
+        string blob2 = Storage.BlobNaming.InstanceBlobName(id2);
+        string decoded1 = Storage.BlobNaming.DecodeInstanceIdFromBlobName(blob1, Storage.BlobNaming.InstancesPrefix, ".jsonl");
+        string decoded2 = Storage.BlobNaming.DecodeInstanceIdFromBlobName(blob2, Storage.BlobNaming.InstancesPrefix, ".jsonl");
+        string dotBlob = Storage.BlobNaming.InstanceBlobName(trailingDotId);
+        string dotPrefix = Storage.BlobNaming.InstancePrefixFilter(trailingDotId);
+        string jsonlBlob = Storage.BlobNaming.InstanceBlobName(jsonlId);
+        string decodedJsonl = Storage.BlobNaming.DecodeInstanceIdFromBlobName(jsonlBlob, Storage.BlobNaming.InstancesPrefix, ".jsonl");
+
+        // Assert
+        Assert.EndsWith(".jsonl", blob1, StringComparison.Ordinal);
+        Assert.EndsWith(".jsonl", blob2, StringComparison.Ordinal);
+        Assert.NotEqual(blob1, blob2);
+        Assert.Equal(id1, decoded1);
+        Assert.Equal(id2, decoded2);
+        Assert.StartsWith(dotPrefix, dotBlob, StringComparison.Ordinal);
+        Assert.Equal(trailingDotId, Storage.BlobNaming.DecodeInstanceIdFromBlobName(dotBlob, Storage.BlobNaming.InstancesPrefix, ".jsonl"));
+        Assert.Equal("instances/report.jsonl.jsonl", jsonlBlob);
+        Assert.Equal(jsonlId, decodedJsonl);
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateInstanceId("bad-\uD800-id"));
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateFileExtension("jsonl"));
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateFileExtension(".bad/ext"));
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateFileExtension(".bad..ext"));
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateContentType("   "));
+        Assert.Throws<ArgumentException>(() => Storage.BlobNaming.ValidateContentType("text/plain\r\nX-Injected: 1"));
+    }
+
+    [Fact]
+    public async Task DefaultNdjsonSerializer_UsesJsonlExtensionAndNdjsonContentType()
+    {
+        // Arrange
+        InMemoryOrchestrationBlobStore store = new();
+        await using BlobTestHarness harness = await BlobTestHarness.StartAsync(
+            store,
+            tasks =>
+            {
+                tasks.AddOrchestratorFunc<string, string>("Hello", (_, input) => Task.FromResult($"hi-{input}"));
+            });
+
+        // Act
+        string instanceId = await harness.Client.ScheduleNewOrchestrationInstanceAsync(
+            "Hello",
+            "world",
+            new StartOrchestrationOptions { InstanceId = "order-42" });
+        OrchestrationMetadata result = await harness.Client.WaitForInstanceCompletionAsync(instanceId, getInputsAndOutputs: true);
+
+        // Assert
+        Assert.Equal(OrchestrationRuntimeStatus.Completed, result.RuntimeStatus);
+        Assert.Equal(".jsonl", NdjsonHistoryLogSerializer.Default.FileExtension);
+        Assert.Equal("application/x-ndjson", NdjsonHistoryLogSerializer.Default.ContentType);
+        Assert.True(store.BlobExists("instances/order-42.jsonl"));
+        Assert.Equal("application/x-ndjson", store.GetContentType("instances/order-42.jsonl"));
     }
 
     [Fact]
@@ -164,6 +237,9 @@ public class SerializationAndOptionsTests
         Assert.Equal(OrchestrationRuntimeStatus.Completed, result.RuntimeStatus);
         Assert.Equal("CUSTOM-CODEC", result.ReadOutputAs<string>());
         Assert.True(customSerializer.SerializeCalls >= 2);
+        Assert.True(store.BlobExists($"instances/{instanceId}"));
+        Assert.False(store.BlobExists($"instances/{instanceId}.jsonl"));
+        Assert.Null(store.GetContentType($"instances/{instanceId}"));
     }
 
     [Fact]
@@ -235,6 +311,9 @@ public class SerializationAndOptionsTests
 
     sealed class GzipFramedHistoryLogSerializer : IHistoryLogSerializer
     {
+        // Self-synchronizing frame magic + explicit abort/recovery marker so truncated multi-chunk writes resync cleanly (V10).
+        static readonly byte[] FrameMagic = [(byte)'D', (byte)'T', (byte)'G', (byte)'Z', 0x01, 0xFE, 0x02, 0xFD];
+        static readonly byte[] RecoveryMarker = [(byte)'D', (byte)'T', (byte)'R', (byte)'S', 0xFF, 0x00, 0xAA, 0x55];
         int serializeCalls;
 
         public int SerializeCalls => Volatile.Read(ref this.serializeCalls);
@@ -250,31 +329,67 @@ public class SerializationAndOptionsTests
             }
 
             byte[] payload = compressed.ToArray();
-            byte[] framed = new byte[4 + payload.Length];
-            BinaryPrimitives.WriteInt32LittleEndian(framed.AsSpan(0, 4), payload.Length);
-            payload.CopyTo(framed.AsSpan(4));
+            byte[] framed = new byte[FrameMagic.Length + 4 + payload.Length];
+            FrameMagic.CopyTo(framed, 0);
+            BinaryPrimitives.WriteInt32LittleEndian(framed.AsSpan(FrameMagic.Length, 4), payload.Length);
+            payload.CopyTo(framed.AsSpan(FrameMagic.Length + 4));
             return framed;
         }
 
+        public ReadOnlyMemory<byte> GetTruncatedTailRecoveryMarker() => RecoveryMarker;
+
         public IReadOnlyList<HistoryLogBatch> Deserialize(ReadOnlyMemory<byte> data)
+            => this.Deserialize(data, out _);
+
+        public IReadOnlyList<HistoryLogBatch> Deserialize(ReadOnlyMemory<byte> data, out bool hasTruncatedTail)
         {
+            hasTruncatedTail = false;
             List<HistoryLogBatch> results = [];
+            ReadOnlySpan<byte> span = data.Span;
             int offset = 0;
-            while (offset + 4 <= data.Length)
+
+            while (offset < span.Length)
             {
-                int length = BinaryPrimitives.ReadInt32LittleEndian(data.Span.Slice(offset, 4));
-                offset += 4;
-                if (offset + length > data.Length)
+                if (span.Length - offset < FrameMagic.Length + 4 || !span.Slice(offset, FrameMagic.Length).SequenceEqual(FrameMagic))
                 {
+                    int nextRecovery = span.Slice(offset).IndexOf(RecoveryMarker);
+                    if (nextRecovery >= 0)
+                    {
+                        offset += nextRecovery + RecoveryMarker.Length;
+                        continue;
+                    }
+
+                    hasTruncatedTail = true;
                     break;
                 }
 
-                using MemoryStream input = new(data.Slice(offset, length).ToArray());
+                int length = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + FrameMagic.Length, 4));
+                int payloadStart = offset + FrameMagic.Length + 4;
+                int frameEnd = payloadStart + length;
+
+                // Check whether a recovery marker interrupts this partial frame (spanning past frameEnd when <8 bytes were missing!).
+                int markerSearchLen = Math.Min(span.Length - payloadStart, length + RecoveryMarker.Length - 1);
+                int embeddedRecovery = markerSearchLen >= RecoveryMarker.Length
+                    ? span.Slice(payloadStart, markerSearchLen).IndexOf(RecoveryMarker)
+                    : -1;
+                if (embeddedRecovery >= 0)
+                {
+                    offset = payloadStart + embeddedRecovery + RecoveryMarker.Length;
+                    continue;
+                }
+
+                if (length < 0 || frameEnd > span.Length)
+                {
+                    hasTruncatedTail = true;
+                    break;
+                }
+
+                using MemoryStream input = new(data.Slice(payloadStart, length).ToArray());
                 using GZipStream gz = new(input, CompressionMode.Decompress);
                 using MemoryStream output = new();
                 gz.CopyTo(output);
                 results.AddRange(NdjsonHistoryLogSerializer.Default.Deserialize(output.ToArray()));
-                offset += length;
+                offset = frameEnd;
             }
 
             return results;

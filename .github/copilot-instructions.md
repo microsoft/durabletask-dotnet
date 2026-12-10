@@ -86,6 +86,14 @@ Unit tests should follow these guidelines:
 - Avoid adding excessive comments to tests. Instead favor clear easy to understand code.
 - Follow the patterns in the unit tests in the same project or classes to which new tests are being added.
 
+## Performance Benchmarks
+
+Whenever you make changes that can impact throughput, latency, CPU usage, memory usage, or Azure Storage request count (for example, changes to `src/AzureBlobStorage/`, `src/Worker/`, `src/Client/`, or serialization/replay hot paths):
+
+- Follow the `storage-benchmark-check` skill (`.github/skills/storage-benchmark-check/SKILL.md`) to re-run `benchmarks/StorageBenchmarks/run-benchmarks.ps1` locally in Docker.
+- Compare median and min–max ranges for throughput, latency percentiles, CPU, peak RSS, HTTP requests per orchestration, and estimated GPv2 cost against `benchmarks/StorageBenchmarks/results/beskar-interleaved-1k/results.json`.
+- Investigate any regression in HTTP call count, latency, or resource usage before completing the task.
+
 ## Code Review Guidelines
 
 When reviewing code, follow these guidelines:

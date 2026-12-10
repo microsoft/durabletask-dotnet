@@ -37,7 +37,7 @@ the same as Client, Abstractions, and most other `Microsoft.DurableTask.*` packa
 `Generators`, deliberately keep their own independent version) — it has no package-local version override of
 its own. Release the matching SDK Client and Abstractions packages containing the purge models alongside this
 one; published Client `1.26.0` predates those models and is not sufficient. The **Prepare Release** workflow
-(see `doc/release_process.md`) already bumps the shared version for every package that follows it, including
+(see `eng/release_process.md`) already bumps the shared version for every package that follows it, including
 this one, with no separate step required. Repository builds use source project references; no external
 Client-version bootstrap property is required.
 

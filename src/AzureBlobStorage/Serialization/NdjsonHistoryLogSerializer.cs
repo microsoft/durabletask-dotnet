@@ -15,6 +15,9 @@ namespace Microsoft.DurableTask.AzureBlobStorage.Serialization;
 /// </summary>
 public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
 {
+    internal const string DefaultFileExtension = ".jsonl";
+    internal const string DefaultContentType = "application/x-ndjson";
+
     static readonly byte[] TruncatedTailRecoveryMarkerBytes = Encoding.UTF8.GetBytes("\n{\"aborted\":true}\n");
     static readonly JsonWriterOptions WriterOptions = new()
     {
@@ -26,6 +29,12 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
     /// Gets the default shared <see cref="NdjsonHistoryLogSerializer"/> instance.
     /// </summary>
     public static NdjsonHistoryLogSerializer Default { get; } = new();
+
+    /// <inheritdoc/>
+    public string FileExtension => DefaultFileExtension;
+
+    /// <inheritdoc/>
+    public string? ContentType => DefaultContentType;
 
     /// <inheritdoc/>
     public ReadOnlyMemory<byte> Serialize(HistoryLogBatch batch)
@@ -61,6 +70,42 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             if (batch.IsUnprocessedInput)
             {
                 writer.WriteBoolean("unprocessed", true);
+            }
+
+            if (batch.OutboxMessages is { Count: > 0 })
+            {
+                writer.WritePropertyName("outbox");
+                writer.WriteStartArray();
+                foreach (OutboxMessageRecord msg in batch.OutboxMessages)
+                {
+                    WriteOutboxMessage(writer, msg);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (batch.ProcessedMessageIds is { Count: > 0 })
+            {
+                writer.WritePropertyName("processedMsgIds");
+                writer.WriteStartArray();
+                foreach (string msgId in batch.ProcessedMessageIds)
+                {
+                    writer.WriteStringValue(msgId);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (batch.AcknowledgedOutboxMessageIds is { Count: > 0 })
+            {
+                writer.WritePropertyName("outboxAcks");
+                writer.WriteStartArray();
+                foreach (string msgId in batch.AcknowledgedOutboxMessageIds)
+                {
+                    writer.WriteStringValue(msgId);
+                }
+
+                writer.WriteEndArray();
             }
 
             writer.WriteEndObject();
@@ -131,6 +176,14 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 break;
             }
 
+            // Always honor an explicit abort marker on the next line BEFORE attempting to parse the current line,
+            // because a crash could have occurred right after '}' and before '\n'.
+            if (i + 1 < lines.Count && IsAbortedMarkerLine(lines[i + 1].Line))
+            {
+                i++;
+                continue;
+            }
+
             if (TryParseLine(line, out HistoryLogBatch? batch, out bool isAbortedMarker))
             {
                 if (isAbortedMarker)
@@ -143,14 +196,6 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                     batches.Add(batch);
                 }
 
-                continue;
-            }
-
-            // If this line failed to parse because it was an incomplete multi-chunk write whose tail was closed
-            // by a recovery marker on the very next line, skip both safely.
-            if (i + 1 < lines.Count && IsAbortedMarkerLine(lines[i + 1].Line))
-            {
-                i++;
                 continue;
             }
 
@@ -175,10 +220,6 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
         {
             writer.WriteStartObject();
             writer.WriteString("executionId", payload.ExecutionId);
-            if (payload.IsContinueAsNewSeed)
-            {
-                writer.WriteBoolean("continueAsNew", true);
-            }
 
             if (payload.PendingStart is not null)
             {
@@ -193,6 +234,30 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 foreach (HistoryEvent ev in payload.CarryoverEvents)
                 {
                     WriteHistoryEvent(writer, ev);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (payload.RecentProcessedMessageIds is { Count: > 0 })
+            {
+                writer.WritePropertyName("recentMsgIds");
+                writer.WriteStartArray();
+                foreach (string id in payload.RecentProcessedMessageIds)
+                {
+                    writer.WriteStringValue(id);
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (payload.PendingOutbox is { Count: > 0 })
+            {
+                writer.WritePropertyName("pendingOutbox");
+                writer.WriteStartArray();
+                foreach (OutboxMessageRecord msg in payload.PendingOutbox)
+                {
+                    WriteOutboxMessage(writer, msg);
                 }
 
                 writer.WriteEndArray();
@@ -219,7 +284,6 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
         using JsonDocument doc = JsonDocument.Parse(data);
         JsonElement root = doc.RootElement;
         string executionId = GetOptionalString(root, "executionId") ?? string.Empty;
-        bool isContinueAsNew = GetOptionalBool(root, "continueAsNew");
 
         ExecutionStartedEvent? pendingStart = null;
         if (root.TryGetProperty("pendingStart", out JsonElement startEl) && startEl.ValueKind == JsonValueKind.Object)
@@ -237,7 +301,30 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             }
         }
 
-        return new ActiveMarkerPayload(executionId, pendingStart, carryover, isContinueAsNew);
+        List<string>? recentMsgIds = null;
+        if (root.TryGetProperty("recentMsgIds", out JsonElement recentEl) && recentEl.ValueKind == JsonValueKind.Array)
+        {
+            recentMsgIds = new List<string>(recentEl.GetArrayLength());
+            foreach (JsonElement item in recentEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } id)
+                {
+                    recentMsgIds.Add(id);
+                }
+            }
+        }
+
+        List<OutboxMessageRecord>? pendingOutbox = null;
+        if (root.TryGetProperty("pendingOutbox", out JsonElement outboxEl) && outboxEl.ValueKind == JsonValueKind.Array)
+        {
+            pendingOutbox = new List<OutboxMessageRecord>(outboxEl.GetArrayLength());
+            foreach (JsonElement item in outboxEl.EnumerateArray())
+            {
+                pendingOutbox.Add(ReadOutboxMessage(item));
+            }
+        }
+
+        return new ActiveMarkerPayload(executionId, pendingStart, carryover, recentMsgIds, pendingOutbox);
     }
 
     static bool TryParseLine(ReadOnlyMemory<byte> line, out HistoryLogBatch? batch, out bool isAbortedMarker)
@@ -275,7 +362,48 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             string? customStatus = hasCustomStatus ? GetOptionalString(root, "customStatus") : null;
             bool unprocessed = GetOptionalBool(root, "unprocessed");
 
-            batch = new HistoryLogBatch(events, customStatus, hasCustomStatus, unprocessed);
+            List<OutboxMessageRecord>? outbox = null;
+            if (root.TryGetProperty("outbox", out JsonElement outboxEl) && outboxEl.ValueKind == JsonValueKind.Array)
+            {
+                outbox = new List<OutboxMessageRecord>(outboxEl.GetArrayLength());
+                foreach (JsonElement item in outboxEl.EnumerateArray())
+                {
+                    outbox.Add(ReadOutboxMessage(item));
+                }
+            }
+
+            List<string>? processedMsgIds = null;
+            if (root.TryGetProperty("processedMsgIds", out JsonElement msgIdsEl) && msgIdsEl.ValueKind == JsonValueKind.Array)
+            {
+                processedMsgIds = new List<string>(msgIdsEl.GetArrayLength());
+                foreach (JsonElement item in msgIdsEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } id)
+                    {
+                        processedMsgIds.Add(id);
+                    }
+                }
+            }
+
+            List<string>? outboxAcks = null;
+            if (root.TryGetProperty("outboxAcks", out JsonElement acksEl) && acksEl.ValueKind == JsonValueKind.Array)
+            {
+                outboxAcks = new List<string>(acksEl.GetArrayLength());
+                foreach (JsonElement item in acksEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } id)
+                    {
+                        outboxAcks.Add(id);
+                    }
+                }
+            }
+
+            batch = new HistoryLogBatch(events, customStatus, hasCustomStatus, unprocessed)
+            {
+                OutboxMessages = outbox,
+                ProcessedMessageIds = processedMsgIds,
+                AcknowledgedOutboxMessageIds = outboxAcks,
+            };
             return true;
         }
         catch (JsonException)
@@ -451,7 +579,7 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
     {
         string typeText = el.GetProperty("type").GetString()
             ?? throw new InvalidDataException("History event missing 'type'.");
-        if (!Enum.TryParse(typeText, ignoreCase: false, out HistoryEventType eventType))
+        if (!Enum.TryParse(typeText, ignoreCase: false, out HistoryEventType eventType) || !Enum.IsDefined(eventType))
         {
             throw new InvalidDataException($"Unknown history event type '{typeText}'.");
         }
@@ -900,6 +1028,217 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
         return DateTimeOffset.Parse(el.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
     }
 
+    internal static ReadOnlyMemory<byte> SerializeHubConfig(HubConfigPayload config)
+    {
+        ArrayBufferWriter<byte> buffer = new(128);
+        using (Utf8JsonWriter writer = new(buffer, WriterOptions))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("schemaVersion", config.SchemaVersion);
+            writer.WriteNumber("partitionCount", config.PartitionCount);
+            writer.WriteString("createdAtUtc", config.CreatedAtUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+            writer.WriteEndObject();
+        }
+
+        return buffer.WrittenMemory;
+    }
+
+    internal static HubConfigPayload DeserializeHubConfig(ReadOnlyMemory<byte> data)
+    {
+        using JsonDocument doc = JsonDocument.Parse(data);
+        JsonElement root = doc.RootElement;
+        int schemaVersion = root.TryGetProperty("schemaVersion", out JsonElement sv) ? sv.GetInt32() : 1;
+        int partitionCount = root.GetProperty("partitionCount").GetInt32();
+        DateTimeOffset createdAt = root.TryGetProperty("createdAtUtc", out JsonElement ts) && ts.ValueKind == JsonValueKind.String
+            ? DateTimeOffset.Parse(ts.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+            : default;
+        return new HubConfigPayload(schemaVersion, partitionCount, createdAt);
+    }
+
+    internal static ReadOnlyMemory<byte> SerializeInboxMessage(InboxMessagePayload payload)
+    {
+        ArrayBufferWriter<byte> buffer = new(512);
+        using (Utf8JsonWriter writer = new(buffer, WriterOptions))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("messageId", payload.MessageId);
+            writer.WriteString("kind", payload.Kind);
+            writer.WriteString("targetInstanceId", payload.TargetInstanceId);
+            WriteOptionalString(writer, "targetExecutionId", payload.TargetExecutionId);
+            if (payload.Recursive)
+            {
+                writer.WriteBoolean("recursive", true);
+            }
+
+            if (payload.Event is not null)
+            {
+                writer.WritePropertyName("event");
+                WriteHistoryEvent(writer, payload.Event);
+            }
+
+            if (payload.StartEvent is not null)
+            {
+                writer.WritePropertyName("startEvent");
+                WriteHistoryEvent(writer, payload.StartEvent);
+            }
+
+            if (payload.DedupeStatuses is not null)
+            {
+                writer.WritePropertyName("dedupeStatuses");
+                writer.WriteStartArray();
+                foreach (OrchestrationRuntimeStatus status in payload.DedupeStatuses)
+                {
+                    writer.WriteStringValue(status.ToString());
+                }
+
+                writer.WriteEndArray();
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return buffer.WrittenMemory;
+    }
+
+    internal static InboxMessagePayload? DeserializeInboxMessage(ReadOnlyMemory<byte> data)
+    {
+        if (data.IsEmpty || IsWhitespaceOnly(data.Span))
+        {
+            return null;
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(data);
+        JsonElement root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidDataException("Inbox message payload must be a JSON object.");
+        }
+
+        // U15: Translate missing/invalid required properties into InvalidDataException so malformed blobs are quarantined cleanly.
+        if (!root.TryGetProperty("messageId", out JsonElement msgIdEl) || msgIdEl.ValueKind != JsonValueKind.String
+            || !root.TryGetProperty("kind", out JsonElement kindEl) || kindEl.ValueKind != JsonValueKind.String
+            || !root.TryGetProperty("targetInstanceId", out JsonElement targetEl) || targetEl.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidDataException("Inbox message JSON is missing required 'messageId', 'kind', or 'targetInstanceId' string properties.");
+        }
+
+        string messageId = msgIdEl.GetString() ?? string.Empty;
+        string kind = kindEl.GetString() ?? string.Empty;
+        string targetInstanceId = targetEl.GetString() ?? string.Empty;
+        if (string.IsNullOrEmpty(messageId) || string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(targetInstanceId))
+        {
+            throw new InvalidDataException("Inbox message JSON has empty 'messageId', 'kind', or 'targetInstanceId'.");
+        }
+        string? targetExecutionId = GetOptionalString(root, "targetExecutionId");
+        bool recursive = GetOptionalBool(root, "recursive");
+
+        // V08: Translate nested missing/malformed JSON field errors into InvalidDataException so malformed blobs are quarantined cleanly.
+        HistoryEvent? ev;
+        ExecutionStartedEvent? startEv;
+        try
+        {
+            ev = root.TryGetProperty("event", out JsonElement evEl) && evEl.ValueKind == JsonValueKind.Object
+                ? ReadHistoryEvent(evEl)
+                : null;
+            startEv = root.TryGetProperty("startEvent", out JsonElement startEl) && startEl.ValueKind == JsonValueKind.Object
+                ? ReadHistoryEvent(startEl) as ExecutionStartedEvent
+                : null;
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException or ArgumentException or NotSupportedException)
+        {
+            throw new InvalidDataException("Inbox message contains a malformed nested history event.", ex);
+        }
+
+        // V08: Reject malformed envelopes missing their required kind-specific payload instead of silently dropping them.
+        if (string.Equals(kind, MessageKinds.StartOrchestration, StringComparison.Ordinal))
+        {
+            if (startEv is null)
+            {
+                throw new InvalidDataException("StartOrchestration inbox message is missing a valid 'startEvent' object.");
+            }
+        }
+        else if (kind is MessageKinds.RaiseEvent or MessageKinds.Terminate or MessageKinds.Suspend or MessageKinds.Resume or MessageKinds.SubOrchestrationCompletion)
+        {
+            if (ev is null)
+            {
+                throw new InvalidDataException($"Inbox message of kind '{kind}' is missing a valid 'event' object.");
+            }
+        }
+        else
+        {
+            throw new InvalidDataException($"Unknown inbox message kind '{kind}'.");
+        }
+
+        List<OrchestrationRuntimeStatus>? dedupeStatuses = null;
+        if (root.TryGetProperty("dedupeStatuses", out JsonElement dedupeEl) && dedupeEl.ValueKind == JsonValueKind.Array)
+        {
+            dedupeStatuses = new List<OrchestrationRuntimeStatus>(dedupeEl.GetArrayLength());
+            foreach (JsonElement item in dedupeEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String
+                    && Enum.TryParse(item.GetString(), ignoreCase: true, out OrchestrationRuntimeStatus parsed))
+                {
+                    dedupeStatuses.Add(parsed);
+                }
+            }
+        }
+
+        return new InboxMessagePayload(
+            messageId,
+            kind,
+            targetInstanceId,
+            targetExecutionId,
+            ev,
+            startEv,
+            recursive,
+            dedupeStatuses);
+    }
+
+    static void WriteOutboxMessage(Utf8JsonWriter writer, OutboxMessageRecord msg)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("messageId", msg.MessageId);
+        writer.WriteString("kind", msg.Kind);
+        writer.WriteString("targetInstanceId", msg.TargetInstanceId);
+        WriteOptionalString(writer, "targetExecutionId", msg.TargetExecutionId);
+        if (msg.Recursive)
+        {
+            writer.WriteBoolean("recursive", true);
+        }
+
+        if (msg.Event is not null)
+        {
+            writer.WritePropertyName("event");
+            WriteHistoryEvent(writer, msg.Event);
+        }
+
+        if (msg.StartEvent is not null)
+        {
+            writer.WritePropertyName("startEvent");
+            WriteHistoryEvent(writer, msg.StartEvent);
+        }
+
+        writer.WriteEndObject();
+    }
+
+    static OutboxMessageRecord ReadOutboxMessage(JsonElement el)
+    {
+        string messageId = el.GetProperty("messageId").GetString() ?? string.Empty;
+        string kind = el.GetProperty("kind").GetString() ?? string.Empty;
+        string targetInstanceId = el.GetProperty("targetInstanceId").GetString() ?? string.Empty;
+        string? targetExecutionId = GetOptionalString(el, "targetExecutionId");
+        bool recursive = GetOptionalBool(el, "recursive");
+
+        HistoryEvent? ev = el.TryGetProperty("event", out JsonElement evEl) && evEl.ValueKind == JsonValueKind.Object
+            ? ReadHistoryEvent(evEl)
+            : null;
+        ExecutionStartedEvent? startEv = el.TryGetProperty("startEvent", out JsonElement startEl) && startEl.ValueKind == JsonValueKind.Object
+            ? ReadHistoryEvent(startEl) as ExecutionStartedEvent
+            : null;
+
+        return new OutboxMessageRecord(messageId, kind, targetInstanceId, targetExecutionId, ev, startEv, recursive);
+    }
+
     static DateTimeOffset? GetOptionalTimestamp(JsonElement el, string name)
     {
         return el.TryGetProperty(name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
@@ -909,11 +1248,37 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
 }
 
 /// <summary>
-/// Internal payload persisted inside <c>active/{encodedInstanceId}</c> marker blobs for crash-safe
-/// pending starts, scheduled future starts, and <c>ContinueAsNew</c> blob resets.
+/// Internal payload persisted inside <c>active/pNNN/{encodedInstanceId}/{encodedExecutionId}</c> marker blobs for
+/// crash-safe pending starts, scheduled future starts, and <c>ContinueAsNew</c> generation transitions.
 /// </summary>
 internal sealed record ActiveMarkerPayload(
     string ExecutionId,
     ExecutionStartedEvent? PendingStart = null,
     IReadOnlyList<HistoryEvent>? CarryoverEvents = null,
-    bool IsContinueAsNewSeed = false);
+    IReadOnlyList<string>? RecentProcessedMessageIds = null,
+    IReadOnlyList<OutboxMessageRecord>? PendingOutbox = null);
+
+internal sealed record HubConfigPayload(
+    int SchemaVersion,
+    int PartitionCount,
+    DateTimeOffset CreatedAtUtc);
+
+internal sealed record InboxMessagePayload(
+    string MessageId,
+    string Kind,
+    string TargetInstanceId,
+    string? TargetExecutionId = null,
+    HistoryEvent? Event = null,
+    ExecutionStartedEvent? StartEvent = null,
+    bool Recursive = false,
+    IReadOnlyList<OrchestrationRuntimeStatus>? DedupeStatuses = null);
+
+internal static class MessageKinds
+{
+    public const string StartOrchestration = "start";
+    public const string RaiseEvent = "event";
+    public const string Terminate = "terminate";
+    public const string Suspend = "suspend";
+    public const string Resume = "resume";
+    public const string SubOrchestrationCompletion = "sub-completed";
+}

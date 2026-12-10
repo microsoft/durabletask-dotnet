@@ -133,6 +133,61 @@ You can open your Azurite emulator or Azure Storage account in [Azure Storage Ex
 - `partitions/p000`–`partitions/p003`: Partition lease blobs used for multi-worker balancing and failover.
 - `instances/<instanceId>.jsonl`: Human-readable UTF-8 NDJSON append log (`Content-Type: application/x-ndjson`) for each orchestration instance, with status metadata in blob headers.
 
+## Use the internal NuGet package in your own app
+
+Inside this repository, `AzureBlobStorageConsoleApp.csproj` uses a local `<ProjectReference>`. To test `Microsoft.DurableTask.AzureBlobStorage` in a separate project, install the internal prerelease package from the `azfunc` Azure DevOps Artifacts feed (`durabletask-internal`).
+
+### 1. Install the Azure Artifacts Credential Provider
+
+If Visual Studio is not installed, install the [Azure Artifacts Credential Provider](https://github.com/microsoft/artifacts-credprovider) so `dotnet` can authenticate with Microsoft Entra ID:
+
+```powershell
+# Windows (PowerShell)
+iex "& { $(irm https://aka.ms/install-artifacts-credprovider.ps1) }"
+```
+
+```bash
+# macOS / Linux
+sh -c "$(curl -fsSL https://aka.ms/install-artifacts-credprovider.sh)"
+```
+
+### 2. Add a `nuget.config` file to your project
+
+Create a `nuget.config` file next to your `.csproj` or solution file:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="upstream-public" value="https://pkgs.dev.azure.com/azfunc/public/_packaging/upstream-public/nuget/v3/index.json" />
+    <add key="durabletask-internal" value="https://pkgs.dev.azure.com/azfunc/internal/_packaging/durabletask-internal/nuget/v3/index.json" />
+  </packageSources>
+  <disabledPackageSources>
+    <clear />
+  </disabledPackageSources>
+  <packageSourceMapping>
+    <packageSource key="durabletask-internal">
+      <package pattern="Microsoft.DurableTask.*" />
+    </packageSource>
+    <packageSource key="upstream-public">
+      <package pattern="*" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>
+```
+
+### 3. Install the prerelease package
+
+Run `dotnet add package` with `--prerelease` and `--interactive` so the credential provider can sign in with Microsoft Entra ID on the first run:
+
+```bash
+dotnet add package Microsoft.DurableTask.AzureBlobStorage --prerelease --interactive
+dotnet add package Microsoft.Extensions.Hosting
+```
+
+`Microsoft.DurableTask.AzureBlobStorage` includes `Microsoft.DurableTask.Abstractions`, `Microsoft.DurableTask.Client`, `Microsoft.DurableTask.Worker`, `Azure.Identity`, and `Azure.Storage.Blobs` as transitive dependencies.
+
 ## Related documentation
 
 - [Azure Blob Storage Backend Guide](../../docs/azure-blob-storage.md)

@@ -718,6 +718,138 @@ public class MyOrchestrator : TaskOrchestrator<object, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
     }
 
+    [Fact]
+    public async Task TaskOrchestratorCounterOverflowAndMultipleStepLoopBounds_ReportsDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        {|#0:for|} (byte i = 0; i < 200; i += 128)
+        {
+            await context.CallActivityAsync(""Step"", i);
+        }
+
+        {|#1:for|} (int j = 0; j != 3; j++)
+        {
+            await context.CallActivityAsync(""Step"", j);
+            j++;
+        }
+
+        return ""done"";
+    }
+}
+");
+        DiagnosticResult[] expected =
+        [
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"),
+        ];
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
+    [Fact]
+    public async Task TaskOrchestratorBoundedRetryWithEarlyBreakOrReturn_OnlyContinueReportsDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        int retry = 0;
+        while (retry < 3)
+        {
+            if (await context.CallActivityAsync<bool>(""Try"", input))
+            {
+                break;
+            }
+
+            retry++;
+        }
+
+        int attempt = 0;
+        {|#0:while|} (attempt < 3)
+        {
+            if (await context.CallActivityAsync<bool>(""TryContinue"", input))
+            {
+                continue;
+            }
+
+            attempt++;
+        }
+
+        return ""done"";
+    }
+}
+");
+        DiagnosticResult expected = BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator");
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
+    [Fact]
+    public async Task TaskOrchestratorDelegateSemantics_HandlesUninvokedArgsMethodGroupsAndReachingDefs()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        Action unusedCheckpoint = () => context.ContinueAsNew(input);
+        bool runUninvokedHelper = false;
+        {|#0:while|} (runUninvokedHelper)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            Register(unusedCheckpoint);
+        }
+
+        Action<object, bool> methodGroupCheckpoint = context.ContinueAsNew;
+        bool runMethodGroup = false;
+        while (runMethodGroup)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            methodGroupCheckpoint(input, true);
+        }
+
+        Action postLoopAssigned = () => { };
+        bool runPostLoopAssigned = false;
+        {|#1:while|} (runPostLoopAssigned)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            postLoopAssigned();
+        }
+
+        postLoopAssigned = () => context.ContinueAsNew(input);
+
+        Action overwrittenCheckpoint = () => context.ContinueAsNew(input);
+        overwrittenCheckpoint = () => { };
+        bool runOverwritten = false;
+        {|#2:while|} (runOverwritten)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            overwrittenCheckpoint();
+        }
+
+        return ""done"";
+    }
+
+    private static void Register(Action callback)
+    {
+    }
+}
+");
+        DiagnosticResult[] expected =
+        [
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(2).WithArguments("MyOrchestrator"),
+        ];
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

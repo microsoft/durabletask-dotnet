@@ -174,11 +174,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
 
         static bool TryGetLocalInitializerConstant(SemanticModel semanticModel, ILocalSymbol local, out long value)
         {
-            foreach (SyntaxNode syntax in local.DeclaringSyntaxReferences.Select(syntaxRef => syntaxRef.GetSyntax()))
+            foreach (VariableDeclaratorSyntax declarator in local.DeclaringSyntaxReferences
+                .Select(syntaxRef => syntaxRef.GetSyntax())
+                .OfType<VariableDeclaratorSyntax>()
+                .Where(declarator => declarator.Initializer?.Value is not null && declarator.SyntaxTree == semanticModel.SyntaxTree))
             {
-                if (syntax is VariableDeclaratorSyntax { Initializer.Value: ExpressionSyntax initExpr } &&
-                    syntax.SyntaxTree == semanticModel.SyntaxTree &&
-                    TryGetBoundedIntegralConstant(semanticModel.GetConstantValue(initExpr), out value))
+                if (TryGetBoundedIntegralConstant(semanticModel.GetConstantValue(declarator.Initializer!.Value), out value))
                 {
                     return true;
                 }
@@ -236,7 +237,14 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             long boundValue,
             ILoopOperation loopOperation)
         {
-            if (!TryGetCounterInitialValue(semanticModel, counter, loopOperation, out long initialValue))
+            if (!TryGetIntegralTypeRange(counter.Type, out long typeMin, out long typeMax))
+            {
+                return false;
+            }
+
+            if (!TryGetCounterInitialValue(semanticModel, counter, loopOperation, out long initialValue) ||
+                initialValue < typeMin ||
+                initialValue > typeMax)
             {
                 return false;
             }
@@ -247,7 +255,50 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             }
 
             bool isDoWhile = loopOperation is IWhileLoopOperation { ConditionIsTop: false };
-            return EstablishIterationBound(initialValue, comparisonOperator, boundValue, stepDelta, isDoWhile);
+            return EstablishIterationBound(initialValue, comparisonOperator, boundValue, stepDelta, isDoWhile, typeMin, typeMax);
+        }
+
+        static bool TryGetIntegralTypeRange(ITypeSymbol? type, out long typeMin, out long typeMax)
+        {
+            switch (type?.SpecialType)
+            {
+                case SpecialType.System_SByte:
+                    typeMin = sbyte.MinValue;
+                    typeMax = sbyte.MaxValue;
+                    return true;
+                case SpecialType.System_Byte:
+                    typeMin = byte.MinValue;
+                    typeMax = byte.MaxValue;
+                    return true;
+                case SpecialType.System_Int16:
+                    typeMin = short.MinValue;
+                    typeMax = short.MaxValue;
+                    return true;
+                case SpecialType.System_UInt16:
+                    typeMin = ushort.MinValue;
+                    typeMax = ushort.MaxValue;
+                    return true;
+                case SpecialType.System_Int32:
+                    typeMin = int.MinValue;
+                    typeMax = int.MaxValue;
+                    return true;
+                case SpecialType.System_UInt32:
+                    typeMin = uint.MinValue;
+                    typeMax = uint.MaxValue;
+                    return true;
+                case SpecialType.System_Int64:
+                    typeMin = long.MinValue;
+                    typeMax = long.MaxValue;
+                    return true;
+                case SpecialType.System_UInt64:
+                    typeMin = 0;
+                    typeMax = long.MaxValue;
+                    return true;
+                default:
+                    typeMin = 0;
+                    typeMax = 0;
+                    return false;
+            }
         }
 
         static bool TryGetCounterInitialValue(
@@ -390,28 +441,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                 }
             }
 
-            if (!hasUnconditionalStep || deltas.Count == 0)
+            if (!hasUnconditionalStep || deltas.Count != 1)
             {
                 return false;
             }
 
-            long firstDelta = deltas[0];
-            foreach (long delta in deltas)
-            {
-                if ((delta > 0) != (firstDelta > 0))
-                {
-                    return false;
-                }
-            }
-
-            stepDelta = firstDelta > 0 ? deltas.Min() : deltas.Max();
-            if (deltas.Any(d => d != firstDelta))
-            {
-                // Keep exact step consistency for NotEquals checks by using 0 if mixed step sizes occur;
-                // callers requiring exact divisibility will reject if needed, so reject mixed step sizes altogether.
-                return false;
-            }
-
+            stepDelta = deltas[0];
             return true;
         }
 
@@ -449,7 +484,7 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         return true;
                     }
 
-                    if (ContainsContinueOrReturnBranch(statement))
+                    if (ContainsLoopRepeatingBranch(statement))
                     {
                         return false;
                     }
@@ -470,17 +505,10 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             return TryGetCounterStepDelta(unwrapped, counter, out _);
         }
 
-        static bool ContainsContinueOrReturnBranch(IOperation statement)
+        static bool ContainsLoopRepeatingBranch(IOperation statement)
         {
-            foreach (IOperation op in EnumerateSelfAndDescendants(statement))
-            {
-                if (op is IBranchOperation or IReturnOperation)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return EnumerateSelfAndDescendants(statement)
+                .Any(op => op is IBranchOperation { BranchKind: BranchKind.Continue or BranchKind.GoTo } or ILabeledOperation);
         }
 
         static bool TryGetCounterStepDelta(IOperation op, ILocalSymbol counter, out long delta)
@@ -534,13 +562,16 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             BinaryOperatorKind comparisonOperator,
             long boundValue,
             long stepDelta,
-            bool isDoWhile)
+            bool isDoWhile,
+            long typeMin,
+            long typeMax)
         {
             if (stepDelta == 0)
             {
                 return false;
             }
 
+            long iterations;
             switch (comparisonOperator)
             {
                 case BinaryOperatorKind.LessThan:
@@ -549,12 +580,10 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         return false;
                     }
 
-                    if (initialValue >= boundValue)
-                    {
-                        return true;
-                    }
-
-                    return ((boundValue - initialValue - 1) / stepDelta) + 1 <= MaxBoundedLoopConstant;
+                    iterations = initialValue >= boundValue
+                        ? (isDoWhile ? 1 : 0)
+                        : ((boundValue - initialValue - 1) / stepDelta) + 1;
+                    break;
 
                 case BinaryOperatorKind.LessThanOrEqual:
                     if (stepDelta <= 0)
@@ -562,12 +591,10 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         return false;
                     }
 
-                    if (initialValue > boundValue)
-                    {
-                        return true;
-                    }
-
-                    return ((boundValue - initialValue) / stepDelta) + 1 <= MaxBoundedLoopConstant;
+                    iterations = initialValue > boundValue
+                        ? (isDoWhile ? 1 : 0)
+                        : ((boundValue - initialValue) / stepDelta) + 1;
+                    break;
 
                 case BinaryOperatorKind.GreaterThan:
                     if (stepDelta >= 0)
@@ -575,12 +602,10 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         return false;
                     }
 
-                    if (initialValue <= boundValue)
-                    {
-                        return true;
-                    }
-
-                    return ((initialValue - boundValue - 1) / (-stepDelta)) + 1 <= MaxBoundedLoopConstant;
+                    iterations = initialValue <= boundValue
+                        ? (isDoWhile ? 1 : 0)
+                        : ((initialValue - boundValue - 1) / (-stepDelta)) + 1;
+                    break;
 
                 case BinaryOperatorKind.GreaterThanOrEqual:
                     if (stepDelta >= 0)
@@ -588,17 +613,21 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         return false;
                     }
 
-                    if (initialValue < boundValue)
-                    {
-                        return true;
-                    }
-
-                    return ((initialValue - boundValue) / (-stepDelta)) + 1 <= MaxBoundedLoopConstant;
+                    iterations = initialValue < boundValue
+                        ? (isDoWhile ? 1 : 0)
+                        : ((initialValue - boundValue) / (-stepDelta)) + 1;
+                    break;
 
                 case BinaryOperatorKind.NotEquals:
                     if (initialValue == boundValue)
                     {
-                        return !isDoWhile;
+                        if (isDoWhile)
+                        {
+                            return false;
+                        }
+
+                        iterations = 0;
+                        break;
                     }
 
                     if (boundValue > initialValue)
@@ -609,7 +638,12 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                         }
 
                         long distance = boundValue - initialValue;
-                        return distance % stepDelta == 0 && distance / stepDelta <= MaxBoundedLoopConstant;
+                        if (distance % stepDelta != 0)
+                        {
+                            return false;
+                        }
+
+                        iterations = distance / stepDelta;
                     }
                     else
                     {
@@ -620,12 +654,27 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
 
                         long absStep = -stepDelta;
                         long distance = initialValue - boundValue;
-                        return distance % absStep == 0 && distance / absStep <= MaxBoundedLoopConstant;
+                        if (distance % absStep != 0)
+                        {
+                            return false;
+                        }
+
+                        iterations = distance / absStep;
                     }
+
+                    break;
 
                 default:
                     return false;
             }
+
+            if (iterations < 0 || iterations > MaxBoundedLoopConstant)
+            {
+                return false;
+            }
+
+            long terminalValue = initialValue + (iterations * stepDelta);
+            return terminalValue >= typeMin && terminalValue <= typeMax;
         }
 
         static bool IsLocalModifiedInOperation(ILocalSymbol local, IOperation root)
@@ -689,6 +738,111 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
         {
             return Unwrap(operation) is ILocalReferenceOperation localRef &&
                 SymbolEqualityComparer.Default.Equals(localRef.Local, local);
+        }
+
+        static bool ReferencesParameter(IOperation operation, IParameterSymbol parameter)
+        {
+            return UnwrapDelegate(operation) is IParameterReferenceOperation paramRef &&
+                SymbolEqualityComparer.Default.Equals(paramRef.Parameter.OriginalDefinition, parameter);
+        }
+
+        static bool CanDefinitionReachInvocation(
+            IOperation definitionOp,
+            IOperation invocationOp,
+            ILocalSymbol delegateLocal)
+        {
+            if (IsInsideOperation(invocationOp, definitionOp))
+            {
+                return false;
+            }
+
+            if (definitionOp.Syntax.SpanStart > invocationOp.Syntax.SpanStart &&
+                !SharesEnclosingLoop(definitionOp, invocationOp))
+            {
+                return false;
+            }
+
+            for (IOperation? current = invocationOp.Parent; current is not null; current = current.Parent)
+            {
+                if (current is not IBlockOperation block || ContainsLabel(block))
+                {
+                    continue;
+                }
+
+                int invocationStmtIndex = FindContainingStatementIndex(block, invocationOp);
+                if (invocationStmtIndex < 0)
+                {
+                    continue;
+                }
+
+                int defStmtIndex = FindContainingStatementIndex(block, definitionOp);
+                int startCheckIndex = defStmtIndex >= 0 && defStmtIndex < invocationStmtIndex
+                    ? defStmtIndex + 1
+                    : 0;
+
+                for (int j = startCheckIndex; j < invocationStmtIndex; j++)
+                {
+                    if (IsOverwritingSimpleAssignmentToLocal(block.Operations[j], delegateLocal))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        static int FindContainingStatementIndex(IBlockOperation block, IOperation target)
+        {
+            for (int i = 0; i < block.Operations.Length; i++)
+            {
+                if (IsInsideOperation(target, block.Operations[i]))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        static bool SharesEnclosingLoop(IOperation first, IOperation second)
+        {
+            for (IOperation? current = second.Parent; current is not null; current = current.Parent)
+            {
+                if (current is ILoopOperation loop && IsInsideOperation(first, loop))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        static bool IsOverwritingSimpleAssignmentToLocal(IOperation statement, ILocalSymbol local)
+        {
+            return statement switch
+            {
+                IExpressionStatementOperation exprStmt =>
+                    Unwrap(exprStmt.Operation) is ISimpleAssignmentOperation assign &&
+                    IsLocalReference(assign.Target, local) &&
+                    !ReferencesLocal(assign.Value, local),
+                IBlockOperation nestedBlock =>
+                    !ContainsLabel(nestedBlock) &&
+                    nestedBlock.Operations.Any(op => IsOverwritingSimpleAssignmentToLocal(op, local)),
+                _ => false,
+            };
+        }
+
+        static bool ReferencesLocal(IOperation root, ILocalSymbol local)
+        {
+            return EnumerateSelfAndDescendants(root)
+                .OfType<ILocalReferenceOperation>()
+                .Any(localRef => SymbolEqualityComparer.Default.Equals(localRef.Local, local));
+        }
+
+        static bool ContainsLabel(IOperation root)
+        {
+            return EnumerateSelfAndDescendants(root).Any(op => op is ILabeledOperation);
         }
 
         static IOperation GetRootOperation(IOperation operation)
@@ -934,9 +1088,23 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                 }
             }
 
+            bool targetHasSourceBody = this.HasSourceDeclaration(targetMethod);
             foreach (IArgumentOperation argument in invocation.Arguments)
             {
-                this.InspectDelegateTarget(semanticModel, argument.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                if (targetHasSourceBody)
+                {
+                    HashSet<IParameterSymbol> visitedParameters = new(SymbolEqualityComparer.Default);
+                    if (this.IsDelegateParameterInvoked(semanticModel, targetMethod, argument.Parameter, visitedParameters))
+                    {
+                        this.InspectDelegateTarget(semanticModel, argument.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    }
+                }
+                else
+                {
+                    bool ignoredContinueAsNew = false;
+                    this.InspectDelegateTarget(semanticModel, argument.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref ignoredContinueAsNew);
+                }
+
                 if (hasHistoryGrowingCall && hasContinueAsNew)
                 {
                     return;
@@ -962,6 +1130,18 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                     break;
 
                 case IMethodReferenceOperation methodReference:
+                    if (methodReference.Method.IsEqualTo(this.KnownTypeSymbols.TaskOrchestrationContext, "ContinueAsNew"))
+                    {
+                        hasContinueAsNew = true;
+                        break;
+                    }
+
+                    if (this.IsHistoryGrowingContextMethod(methodReference.Method))
+                    {
+                        hasHistoryGrowingCall = true;
+                        break;
+                    }
+
                     this.InspectMethodSymbol(semanticModel, methodReference.Method, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
                     break;
 
@@ -1005,38 +1185,100 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
             ref bool hasHistoryGrowingCall,
             ref bool hasContinueAsNew)
         {
-            foreach (SyntaxNode syntax in delegateLocal.DeclaringSyntaxReferences.Select(syntaxRef => syntaxRef.GetSyntax()))
+            foreach (VariableDeclaratorSyntax declarator in delegateLocal.DeclaringSyntaxReferences
+                .Select(syntaxRef => syntaxRef.GetSyntax())
+                .OfType<VariableDeclaratorSyntax>()
+                .Where(declarator => declarator.Initializer?.Value is not null && this.Compilation.ContainsSyntaxTree(declarator.SyntaxTree)))
             {
-                if (syntax is VariableDeclaratorSyntax { Initializer.Value: ExpressionSyntax initExpr } &&
-                    this.Compilation.ContainsSyntaxTree(syntax.SyntaxTree))
+                SemanticModel declModel = semanticModel.SyntaxTree == declarator.SyntaxTree
+                    ? semanticModel
+                    : this.Compilation.GetSemanticModel(declarator.SyntaxTree);
+                IOperation? declaratorOp = declModel.GetOperation(declarator);
+                IOperation? initOp = declModel.GetOperation(declarator.Initializer!.Value);
+                if (declaratorOp is not null &&
+                    initOp is not null &&
+                    CanDefinitionReachInvocation(declaratorOp, contextOperation, delegateLocal))
                 {
-                    SemanticModel declModel = semanticModel.SyntaxTree == syntax.SyntaxTree
-                        ? semanticModel
-                        : this.Compilation.GetSemanticModel(syntax.SyntaxTree);
-                    IOperation? initOp = declModel.GetOperation(initExpr);
-                    if (initOp is not null)
-                    {
-                        this.InspectDelegateTarget(declModel, initOp, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
-                        if (hasHistoryGrowingCall && hasContinueAsNew)
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
-
-            IOperation rootOperation = GetRootOperation(contextOperation);
-            foreach (IOperation op in EnumerateSelfAndDescendants(rootOperation))
-            {
-                if (op is ISimpleAssignmentOperation assign && IsLocalReference(assign.Target, delegateLocal))
-                {
-                    this.InspectDelegateTarget(semanticModel, assign.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                    this.InspectDelegateTarget(declModel, initOp, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
                     if (hasHistoryGrowingCall && hasContinueAsNew)
                     {
                         return;
                     }
                 }
             }
+
+            IOperation rootOperation = GetRootOperation(contextOperation);
+            foreach (ISimpleAssignmentOperation assign in EnumerateSelfAndDescendants(rootOperation)
+                .OfType<ISimpleAssignmentOperation>()
+                .Where(assign => IsLocalReference(assign.Target, delegateLocal) &&
+                                 CanDefinitionReachInvocation(assign, contextOperation, delegateLocal)))
+            {
+                this.InspectDelegateTarget(semanticModel, assign.Value, visitedMethods, visitedDelegateLocals, ref hasHistoryGrowingCall, ref hasContinueAsNew);
+                if (hasHistoryGrowingCall && hasContinueAsNew)
+                {
+                    return;
+                }
+            }
+        }
+
+        bool HasSourceDeclaration(IMethodSymbol methodSymbol)
+        {
+            return methodSymbol.OriginalDefinition.DeclaringSyntaxReferences
+                .Select(syntaxRef => syntaxRef.GetSyntax())
+                .Any(syntax => syntax is (MethodDeclarationSyntax or LocalFunctionStatementSyntax) &&
+                               this.Compilation.ContainsSyntaxTree(syntax.SyntaxTree));
+        }
+
+        bool IsDelegateParameterInvoked(
+            SemanticModel semanticModel,
+            IMethodSymbol methodSymbol,
+            IParameterSymbol? parameter,
+            HashSet<IParameterSymbol> visitedParameters)
+        {
+            if (parameter is null || parameter.Type.TypeKind != TypeKind.Delegate)
+            {
+                return false;
+            }
+
+            IParameterSymbol originalParameter = parameter.OriginalDefinition;
+            if (!visitedParameters.Add(originalParameter))
+            {
+                return false;
+            }
+
+            foreach (SyntaxNode syntax in methodSymbol.OriginalDefinition.DeclaringSyntaxReferences
+                .Select(syntaxRef => syntaxRef.GetSyntax())
+                .Where(syntax => syntax is (MethodDeclarationSyntax or LocalFunctionStatementSyntax) &&
+                                 this.Compilation.ContainsSyntaxTree(syntax.SyntaxTree)))
+            {
+                SemanticModel calleeModel = semanticModel.SyntaxTree == syntax.SyntaxTree
+                    ? semanticModel
+                    : this.Compilation.GetSemanticModel(syntax.SyntaxTree);
+                IOperation? calleeOperation = calleeModel.GetOperation(syntax);
+                if (calleeOperation is null)
+                {
+                    continue;
+                }
+
+                foreach (IInvocationOperation call in EnumerateSelfAndDescendants(calleeOperation).OfType<IInvocationOperation>())
+                {
+                    if (call.TargetMethod.MethodKind == MethodKind.DelegateInvoke &&
+                        call.Instance is not null &&
+                        ReferencesParameter(call.Instance, originalParameter))
+                    {
+                        return true;
+                    }
+
+                    if (call.Arguments.Any(forwardedArg =>
+                        ReferencesParameter(forwardedArg.Value, originalParameter) &&
+                        this.IsDelegateParameterInvoked(calleeModel, call.TargetMethod, forwardedArg.Parameter, visitedParameters)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         void InspectMethodSymbol(

@@ -50,7 +50,7 @@ For a complete runnable example with Azurite setup instructions, see [samples/Az
 Everything lives in one blob container (default: `durabletask`) under five paths:
 
 - **`hub.json` (Block Blob)** — Immutable hub configuration created once on startup. Stores `partitionCount` (default `4`) and prevents workers or clients from connecting with a different partition count later.
-- **`partitions/p<NNN>` (Block Blob)** — One lease blob per partition (`p000`–`p003` by default). Workers acquire and rebalance these `P` leases instead of holding one lease per orchestration.
+- **`partitions/p<NNN>` and `partitions/w-<workerId>` (Block Blobs)** — `p<NNN>` (`p000`–`p003` by default) is one lease blob per partition. Each active worker also holds a renewed lease on a worker presence blob (`w-<workerId>`). Workers list `partitions/` in one call to count leased `w-*` blobs, calculate fair-share partition ownership, and delete expired `w-*` markers left by crashed workers.
 - **`instances/<id>.jsonl` (Append Blob)** — The durable event log for one orchestration (using the `.jsonl` extension and `application/x-ndjson` `Content-Type` from the default NDJSON serializer; custom `IHistoryLogSerializer` implementations can override `FileExtension` and `ContentType`). Each committed turn appends one line fenced by `If-Match: <ETag>` and `If-Append-Position-Equal`. HTTP metadata headers (`status`, `name`, `epoch`, `createdat`, `lastupdatedat`, `tags`) serve status checks and queries without downloading the log.
 - **`active/p<NNN>/<id>` (Block Blob)** — A partitioned marker that exists only while an orchestration is pending, running, or suspended. It is deleted only after final metadata updates and terminal outbox deliveries finish.
 - **`inbox/p<NNN>/<msgId>` (Block Blob)** — A durable inbox for cross-worker client commands, cold client starts, and idempotent cross-instance outbox deliveries. Hot same-worker calls bypass the inbox completely.
@@ -84,11 +84,12 @@ Only the worker that owns partition `p` writes to instances hashed to `p`. Every
 
 ### Multi-worker live failover and durable outbox
 
-Workers maintain `P` partition leases (`LeaseDuration`, default 15 seconds) and check `partitions/` on `PartitionRebalanceInterval` (default 5 seconds):
+Workers maintain `P` partition leases (`LeaseDuration`, default 15 seconds), hold a renewed worker presence lease on `partitions/w-<workerId>`, and check `partitions/` on `PartitionRebalanceInterval` (default 5 seconds):
 
-1. **Live failover**: If one worker crashes, surviving workers detect the expired partition leases, acquire them, list only `active/p<NNN>/`, and resume every in-progress workflow with no restart.
-2. **Cross-worker and cold client commands**: Commands targeting another worker's partition write a message to `inbox/p<NNN>/`. Each worker performs one worker-level `ListBlobs("inbox/")` check with exponential backoff (`50 ms` to `5 s`) when idle.
-3. **Durable outbox**: Outbound external events, terminations, sub-orchestration starts, and child-to-parent completions commit atomically inside the source turn's `HistoryLogBatch` and deliver idempotently to `inbox/p<target>/` with receiver-side deduplication.
+1. **Fair-share rebalancing**: Each rebalance pass lists `partitions/` once, counts leased `w-*` presence blobs to determine the active worker count, acquires unowned or expired partitions up to fair share, releases excess partitions when new workers join, and deletes expired `w-*` blobs from crashed workers.
+2. **Live failover**: If one worker crashes, surviving workers detect the expired partition leases, acquire them, list only `active/p<NNN>/`, and resume every in-progress workflow with no restart.
+3. **Cross-worker and cold client commands**: Commands targeting another worker's partition write a message to `inbox/p<NNN>/`. Each worker performs one worker-level `ListBlobs("inbox/")` check with exponential backoff (`50 ms` to `5 s`) when idle.
+4. **Durable outbox**: Outbound external events, terminations, sub-orchestration starts, and child-to-parent completions commit atomically inside the source turn's `HistoryLogBatch` and deliver idempotently to `inbox/p<target>/` with receiver-side deduplication.
 
 ### Idle instance eviction and in-memory timers
 

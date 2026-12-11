@@ -149,6 +149,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AzureBlobStorage.Tests", "t
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AzureBlobStorageConsoleApp", "samples\AzureBlobStorageConsoleApp\AzureBlobStorageConsoleApp.csproj", "{82C2DD5E-5C20-41C1-859D-B7832FAF7948}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AzureBlobStorage.StressHarness", "test\AzureBlobStorage.StressHarness\AzureBlobStorage.StressHarness.csproj", "{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -891,6 +893,18 @@ Global
 		{82C2DD5E-5C20-41C1-859D-B7832FAF7948}.Release|x64.Build.0 = Release|Any CPU
 		{82C2DD5E-5C20-41C1-859D-B7832FAF7948}.Release|x86.ActiveCfg = Release|Any CPU
 		{82C2DD5E-5C20-41C1-859D-B7832FAF7948}.Release|x86.Build.0 = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|x64.Build.0 = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Debug|x86.Build.0 = Debug|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|x64.ActiveCfg = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|x64.Build.0 = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|x86.ActiveCfg = Release|Any CPU
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -965,6 +979,7 @@ Global
 		{B7E116EF-2383-44DC-B91E-AFD193322E00} = {8AFC9781-F6F1-4696-BB4A-9ED7CA9D612B}
 		{F576E893-CDD0-4F46-AF1F-66A1055F6FF5} = {E5637F81-2FB9-4CD7-900D-455363B142A7}
 		{82C2DD5E-5C20-41C1-859D-B7832FAF7948} = {EFF7632B-821E-4CFC-B4A0-ED4B24296B17}
+		{7BBB6F12-9210-48CC-B0D7-DDE575728AD0} = {E5637F81-2FB9-4CD7-900D-455363B142A7}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {AB41CB55-35EA-4986-A522-387AB3402E71}

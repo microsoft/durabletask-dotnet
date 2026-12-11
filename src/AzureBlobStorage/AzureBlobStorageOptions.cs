@@ -188,7 +188,7 @@ public sealed class AzureBlobStorageOptions
 
     /// <summary>
     /// Gets the automatic Time-to-Live (TTL) purge configuration for terminal orchestration instances.
-    /// Auto-purge is disabled by default until a positive TTL is configured.
+    /// Auto-purge is enabled by default with a 7-day TTL (<see cref="AutoPurgeOptions.TimeToLive"/>).
     /// </summary>
     public AutoPurgeOptions AutoPurge { get; } = new();
 

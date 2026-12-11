@@ -1932,6 +1932,159 @@ public sealed class FaultInjectionAndPartitioningTests
         Assert.False(store.BlobExists(badEnumBlob));
     }
 
+    [Fact]
+    public async Task ColdClientReuse_WhenPartitionOwnerDrainsInboxBeforeCreateAppendBlob_PreservesLiveActiveMarkerAcrossCrash()
+    {
+        // Arrange: Run 1 completes so instances/{id}.jsonl exists. Then a cold client reuses the same ID while
+        // Worker 1 drains inbox/ BEFORE the cold client's CreateAppendBlobAsync(ifNoneMatch: true) executes.
+        InMemoryOrchestrationBlobStore store = new();
+        const string instanceId = "cold-reuse-race";
+        string instanceBlob = BlobNaming.InstanceBlobName(instanceId);
+        TaskCompletionSource run2StartedOnWorker1 = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource coldClientPausedBeforeCreate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ManualResetEventSlim allowColdClientCreate = new(false);
+
+        void Configure(DurableTaskRegistry tasks)
+        {
+            tasks.AddOrchestratorFunc<bool, string>("ReusableRaceOrch", async (ctx, waitForEvent) =>
+            {
+                if (waitForEvent)
+                {
+                    run2StartedOnWorker1.TrySetResult();
+                    return await ctx.WaitForExternalEvent<string>("Go");
+                }
+
+                return "run1-done";
+            });
+        }
+
+        void ConfigureSlowInbox(AzureBlobStorageOptions opts)
+        {
+            opts.InboxPollingInterval = TimeSpan.FromMinutes(1);
+            opts.MaxInboxPollingInterval = TimeSpan.FromMinutes(1);
+        }
+
+        BlobTestHarness worker1 = await BlobTestHarness.StartAsync(store, Configure, ConfigureSlowInbox);
+        await using BlobTestHarness cold = await BlobTestHarness.StartAsync(store, _ => { }, startWorker: false);
+
+        // Complete Run 1 so instances/{id}.jsonl exists in Completed state.
+        await worker1.Client.ScheduleNewOrchestrationInstanceAsync(
+            "ReusableRaceOrch",
+            input: false,
+            new StartOrchestrationOptions { InstanceId = instanceId });
+        OrchestrationMetadata run1 = await worker1.Client
+            .WaitForInstanceCompletionAsync(instanceId, getInputsAndOutputs: true)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("run1-done", run1.ReadOutputAs<string>());
+
+        // Intercept ONLY the cold client's CreateAppendBlobAsync (the 1st CreateAppendBlob after Run 1 completes)
+        // so Worker 1 drains inbox/ and starts Run 2 before the cold client runs its catch(BlobAlreadyExistsException) block.
+        int interceptedColdCreate = 0;
+        store.OnBeforeCreateAppendBlob = blob =>
+        {
+            if (string.Equals(blob, instanceBlob, StringComparison.Ordinal)
+                && Interlocked.CompareExchange(ref interceptedColdCreate, 1, 0) == 0)
+            {
+                coldClientPausedBeforeCreate.TrySetResult();
+                allowColdClientCreate.Wait(TimeSpan.FromSeconds(5));
+            }
+        };
+
+        // Act: Cold client starts Run 2 and pauses right after uploading inbox/ and active/.
+        Task<string> coldScheduleTask = Task.Run(() => cold.Client.ScheduleNewOrchestrationInstanceAsync(
+            "ReusableRaceOrch",
+            input: true,
+            new StartOrchestrationOptions { InstanceId = instanceId }));
+
+        await coldClientPausedBeforeCreate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Worker 1 drains inbox/ now, adopting/bumping active/ ETag, resetting instances/{id}, and starting Run 2!
+        Assert.True(await worker1.Backend.DrainInboxOnceAsync(CancellationToken.None));
+        await run2StartedOnWorker1.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(store.ListBlobNames(BlobNaming.InboxPrefix));
+
+        // Release the cold client's CreateAppendBlobAsync -> gets BlobAlreadyExistsException!
+        store.OnBeforeCreateAppendBlob = null;
+        allowColdClientCreate.Set();
+        string returnedId = await coldScheduleTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(instanceId, returnedId);
+
+        // Assert: Active marker for Run 2 MUST still exist after cold client finishes!
+        Assert.NotEmpty(store.ListBlobNames(BlobNaming.ActivePrefix));
+
+        // Crash Worker 1 abruptly; Worker 2 MUST recover Run 2 from the intact active marker and complete it!
+        worker1.SimulateAbruptCrash(store, expireLeases: true);
+        await worker1.DisposeAsync();
+
+        await using BlobTestHarness worker2 = await BlobTestHarness.StartAsync(store, Configure);
+        await worker2.Client.RaiseEventAsync(instanceId, "Go", "run2-survived-failover");
+        OrchestrationMetadata run2 = await worker2.Client
+            .WaitForInstanceCompletionAsync(instanceId, getInputsAndOutputs: true)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(OrchestrationRuntimeStatus.Completed, run2.RuntimeStatus);
+        Assert.Equal("run2-survived-failover", run2.ReadOutputAs<string>());
+        Assert.Empty(store.ListBlobNames(BlobNaming.ActivePrefix));
+    }
+
+    [Fact]
+    public async Task LocalReuse_ResetCommittedBeforeCancellation_PreservesActiveMarkerForFailoverRecovery()
+    {
+        // Arrange: Run 1 completes, then Run 2 resets instances/{id}.jsonl on storage and immediately throws
+        // OperationCanceledException before returning (simulating worker shutdown mid-HTTP-response).
+        InMemoryOrchestrationBlobStore store = new();
+        const string instanceId = "local-reuse-cancel";
+        string instanceBlob = BlobNaming.InstanceBlobName(instanceId);
+
+        void Configure(DurableTaskRegistry tasks)
+        {
+            tasks.AddOrchestratorFunc<string, string>("EchoOrch", (_, val) => Task.FromResult(val));
+        }
+
+        BlobTestHarness worker1 = await BlobTestHarness.StartAsync(store, Configure);
+        await worker1.Client.ScheduleNewOrchestrationInstanceAsync(
+            "EchoOrch",
+            "first",
+            new StartOrchestrationOptions { InstanceId = instanceId });
+        await worker1.Client.WaitForInstanceCompletionAsync(instanceId).WaitAsync(TimeSpan.FromSeconds(5));
+
+        int injected = 0;
+        store.OnAfterMutation = (op, blob) =>
+        {
+            if (op == "CreateAppendBlob"
+                && string.Equals(blob, instanceBlob, StringComparison.Ordinal)
+                && Interlocked.CompareExchange(ref injected, 1, 0) == 0)
+            {
+                throw new OperationCanceledException("Simulated worker cancellation right after reset committed.");
+            }
+        };
+
+        // Act
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            worker1.Client.ScheduleNewOrchestrationInstanceAsync(
+                "EchoOrch",
+                "second",
+                new StartOrchestrationOptions { InstanceId = instanceId }));
+
+        store.OnAfterMutation = null;
+        Assert.Equal(1, injected);
+        Assert.NotEmpty(store.ListBlobNames(BlobNaming.ActivePrefix));
+
+        // Crash Worker 1; Worker 2 MUST recover and complete "second" from the preserved active marker!
+        worker1.SimulateAbruptCrash(store, expireLeases: true);
+        await worker1.DisposeAsync();
+
+        await using BlobTestHarness worker2 = await BlobTestHarness.StartAsync(store, Configure);
+        OrchestrationMetadata run2 = await worker2.Client
+            .WaitForInstanceCompletionAsync(instanceId, getInputsAndOutputs: true)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(OrchestrationRuntimeStatus.Completed, run2.RuntimeStatus);
+        Assert.Equal("second", run2.ReadOutputAs<string>());
+        Assert.Empty(store.ListBlobNames(BlobNaming.ActivePrefix));
+    }
+
     sealed class BrokenLegacySerializer : IHistoryLogSerializer
     {
         public ReadOnlyMemory<byte> Serialize(HistoryLogBatch batch)

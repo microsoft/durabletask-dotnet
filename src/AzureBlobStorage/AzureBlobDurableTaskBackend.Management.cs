@@ -117,12 +117,21 @@ public sealed partial class AzureBlobDurableTaskBackend
             ifNoneMatch: false,
             cancellationToken).ConfigureAwait(false);
 
-        string activeETag = await this.store.UploadBlockBlobAsync(
-            activeBlobName,
-            seedBytes,
-            metadata: null,
-            ifNoneMatch: true,
-            cancellationToken).ConfigureAwait(false);
+        string activeETag;
+        try
+        {
+            activeETag = await this.store.UploadBlockBlobAsync(
+                activeBlobName,
+                seedBytes,
+                metadata: null,
+                ifNoneMatch: true,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (BlobAlreadyExistsException)
+        {
+            // The partition owner already drained inboxBlobName and created activeBlobName for this executionId.
+            return instanceId;
+        }
 
         try
         {
@@ -136,21 +145,55 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
         catch (BlobAlreadyExistsException)
         {
-            // Blob already exists: remove our unused per-execution marker and check deduplication read-only.
-            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeETag, CancellationToken.None)
-                .ConfigureAwait(false);
-
+            // Check existing blob properties BEFORE deleting activeBlobName or enforcing dedupe:
+            // the partition owner may have already drained inboxBlobName and started THIS executionId.
             BlobPropertiesData? existingProps = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
                 .ConfigureAwait(false);
             if (existingProps is not null
-                && BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary)
-                && !this.IsLogicallyExpired(existingSummary)
-                && ShouldDedupe(existingSummary.Status, dedupeStatuses))
+                && BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary))
             {
-                await this.store.DeleteBlobIfExistsAsync(inboxBlobName, leaseId: null, expectedETag: inboxETag, CancellationToken.None)
-                    .ConfigureAwait(false);
-                throw new OrchestrationAlreadyExistsException(
-                    $"An orchestration instance with ID '{instanceId}' already exists with status '{existingSummary.Status}'.");
+                if (string.Equals(existingSummary.ExecutionId, executionId, StringComparison.Ordinal))
+                {
+                    return instanceId;
+                }
+
+                // A different execution currently owns instances/{id}: remove our unused marker using its ETag so
+                // that if the partition owner concurrently adopts and bumps the marker ETag, HTTP 412 preserves it.
+                try
+                {
+                    await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeETag, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (BlobLeaseFencedException)
+                {
+                }
+
+                if (!this.IsLogicallyExpired(existingSummary)
+                    && ShouldDedupe(existingSummary.Status, dedupeStatuses))
+                {
+                    try
+                    {
+                        await this.store.DeleteBlobIfExistsAsync(inboxBlobName, leaseId: null, expectedETag: inboxETag, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch (BlobLeaseFencedException)
+                    {
+                    }
+
+                    throw new OrchestrationAlreadyExistsException(
+                        $"An orchestration instance with ID '{instanceId}' already exists with status '{existingSummary.Status}'.");
+                }
+            }
+            else
+            {
+                try
+                {
+                    await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeETag, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (BlobLeaseFencedException)
+                {
+                }
             }
         }
 
@@ -227,26 +270,25 @@ public sealed partial class AzureBlobDurableTaskBackend
                 nameof(serializedInput));
         }
 
-        // R01: Per-execution active marker path prevents two creators or generations from clobbering each other's markers.
-        string? activeBlobETag = null;
-        bool createdActiveMarker = false;
-        try
+        // Check activeInstances before writing activeBlobName so duplicate inbox redeliveries for an already
+        // running local execution never overwrite its live ActiveBlobETag.
+        if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? alreadyRunning)
+            && !alreadyRunning.IsFenced
+            && string.Equals(alreadyRunning.ExecutionId, executionId, StringComparison.Ordinal))
         {
-            activeBlobETag = await this.store.UploadBlockBlobAsync(
-                activeBlobName,
-                seedBytes,
-                metadata: null,
-                ifNoneMatch: true,
-                cancellationToken).ConfigureAwait(false);
-            createdActiveMarker = true;
+            return instanceId;
         }
-        catch (BlobAlreadyExistsException)
-        {
-            // Same executionId marker already exists (for example, created by cold client before inbox delivery).
-            BlobPropertiesData? markerProps = await this.store.GetPropertiesAsync(activeBlobName, cancellationToken)
-                .ConfigureAwait(false);
-            activeBlobETag = markerProps?.ETag;
-        }
+
+        // R01: Per-execution active marker path prevents two creators or generations from clobbering each other's
+        // markers. Overwriting with ifNoneMatch: false intentionally bumps the marker ETag if a cold/non-owning
+        // creator uploaded it first, so any stale cold-client cleanup (If-Match: oldETag) fails safely with HTTP 412.
+        string activeBlobETag = await this.store.UploadBlockBlobAsync(
+            activeBlobName,
+            seedBytes,
+            metadata: null,
+            ifNoneMatch: false,
+            cancellationToken).ConfigureAwait(false);
+        bool createdActiveMarker = true;
 
         BlobWriteResult writeResult;
         try
@@ -286,9 +328,18 @@ public sealed partial class AzureBlobDurableTaskBackend
                 {
                     if (existingProps.ContentLength > 0)
                     {
-                        if (createdActiveMarker)
+                        if (IsTerminal(existingSummary.Status))
                         {
-                            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                            if (createdActiveMarker)
+                            {
+                                await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+                        else
+                        {
+                            // Keep the active marker intact and recover the non-terminal execution.
+                            await this.RecoverSingleInstanceInPartitionAsync(partition, instanceId, cancellationToken)
                                 .ConfigureAwait(false);
                         }
 
@@ -363,12 +414,40 @@ public sealed partial class AzureBlobDurableTaskBackend
                     dedupeStatuses,
                     cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (OrchestrationAlreadyExistsException)
             {
                 if (createdActiveMarker)
                 {
                     await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
                         .ConfigureAwait(false);
+                }
+
+                throw;
+            }
+            catch
+            {
+                // Only delete activeBlobName if we can confirm the reset did NOT commit this executionId to
+                // instances/{id}; otherwise keep the marker so partition recovery can recover the execution.
+                if (createdActiveMarker)
+                {
+                    try
+                    {
+                        BlobPropertiesData? currentProps = await this.store
+                            .GetPropertiesAsync(instanceBlobName, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        bool resetCommitted = currentProps is not null
+                            && BlobNaming.TryReadMetadataSummary(currentProps.Metadata, out InstanceMetadataSummary? currentSummary)
+                            && string.Equals(currentSummary.ExecutionId, executionId, StringComparison.Ordinal);
+                        if (!resetCommitted)
+                        {
+                            await this.store.DeleteBlobIfExistsAsync(activeBlobName, leaseId: null, expectedETag: activeBlobETag, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch
+                    {
+                        // Leave marker in place if verification fails; recovery cleans up uncommitted markers.
+                    }
                 }
 
                 throw;

@@ -105,6 +105,40 @@ Azure Append Blobs allow at most 50,000 committed blocks per blob:
 
 Azure Append Blobs cap a single append at 4 MiB. Larger turns are split automatically into sequential 4 MiB chunks. If a process crashes between chunks, recovery detects the incomplete line, appends a recovery marker (`{"aborted":true}`), and skips both lines on subsequent reads.
 
+### Automatic Data Purge (TTL)
+
+Auto-purge is enabled by default with a **7-day** TTL (`AutoPurge.TimeToLive = TimeSpan.FromDays(7)`) so terminal orchestration blobs do not accumulate without bound. To change the TTL, set per-status overrides, or disable auto-purge (`TimeToLive = null` or `Timeout.InfiniteTimeSpan`), configure `AutoPurge` on `AzureBlobStorageOptions`:
+
+```csharp
+builder.Services.AddAzureBlobDurableTask(
+    storage =>
+    {
+        storage.AccountUri = new Uri("https://myaccount.blob.core.windows.net");
+        storage.ContainerName = "durabletask";
+
+        // Default TTL for all terminal statuses (Completed, Failed, Terminated).
+        storage.AutoPurge.TimeToLive = TimeSpan.FromMinutes(5);
+
+        // Optional per-status overrides: keep failed workflows longer for diagnostics,
+        // or set Timeout.InfiniteTimeSpan to retain a status indefinitely.
+        storage.AutoPurge.FailedTimeToLive = TimeSpan.FromHours(24);
+        storage.AutoPurge.TerminatedTimeToLive = Timeout.InfiniteTimeSpan;
+    },
+    tasks => { /* ... */ });
+```
+
+How auto-purge operates:
+
+- **Stamped `expiresat` metadata**: When an orchestration reaches a terminal status (`Completed`, `Failed`, or `Terminated`), the worker stamps `x-ms-meta-expiresat` in the existing final `SetMetadata` call (**0 extra HTTP calls**). Active, pending, and suspended orchestrations never receive an expiration stamp and are never purged.
+- **Logical expiration on reads**: Once `UtcNow >= expiresat`, `GetInstanceAsync`, `GetAllInstancesAsync`, `GetOrchestrationHistoryAsync`, `RestartAsync`, and deduplication checks treat the instance as purged immediately — even before background deletion completes.
+- **Fast-path in-memory deletion**: Each worker enqueues its completed instances into a bounded in-memory min-heap (`MaxInMemoryQueueSize`, default `100,000`) and deletes expired blobs using `If-Match: <ETag>` with bounded concurrency (`MaxConcurrentDeletes`, default `16`). If a caller recreates the same instance ID before TTL expires, the ETag changes, Azure returns HTTP 412, and the stale delete is skipped safely.
+- **Delayed Partition 0 fallback sweep**: To recover expirations lost across crashes, restarts, or queue overflow, only the worker that owns `partitions/p000` runs a background `ListBlobs("instances/")` sweep after `InitialSweepDelay` (default `30s`) and then every `SweepInterval` (default `15m`). Partition recovery stays strictly $O(\text{active})$ with 0 ms added startup latency.
+- **Foreground priority**: If Azure Storage returns HTTP `429` or `503` during purging, the purge loops yield with exponential backoff (`1s` to `30s`) so live API traffic keeps priority.
+
+> **Recommendation on Blob Soft Delete**: `Delete Blob` requests are free in Azure Blob Storage billing, but if **Blob Soft Delete** is enabled on the storage account (often 7 days by default), deleted blobs continue to accrue soft-deleted storage capacity charges until the retention period ends. Disable Blob Soft Delete (or use a dedicated storage account with soft delete off) for high-churn ephemeral orchestration workloads.
+
+> **Minimum TTL**: Finite TTL values must be greater than `TimeSpan.Zero`. Use at least 1–5 minutes in multi-replica deployments so remote `WaitForInstanceCompletionAsync` pollers, partition failovers, and client retries can read the terminal result before expiration.
+
 ## What the Blob Data Looks Like
 
 By default, the append log uses human-readable **UTF-8 NDJSON** (one JSON object per line), so you can inspect any workflow directly in Azure Storage Explorer. You can plug in a different codec (such as compressed binary frames) via `AzureBlobStorageOptions.HistoryLogSerializer`.
@@ -119,6 +153,7 @@ x-ms-meta-executionid: 7a3f9c2e8b1d4a6f9e0c1b2a3d4e5f60
 x-ms-meta-status: Completed
 x-ms-meta-createdat: 2026-12-09T14:30:00.1234567Z
 x-ms-meta-lastupdatedat: 2026-12-09T14:30:01.3420000Z
+x-ms-meta-expiresat: 2026-12-09T14:35:01.3420000Z
 x-ms-meta-tags: eyJlbnYiOiJwcm9kIiwidGVhbSI6ImNoZWNrb3V0In0=
 ```
 
@@ -221,7 +256,35 @@ If a >4 MiB append is interrupted mid-write, recovery appends `{"aborted":true}`
 | `MaxHistoryBlobSizeBytes` | `64 MiB` | Maximum allowed history blob download size. |
 | `MaxConcurrentOrchestrations` / `MaxConcurrentActivities` | `64` / `128` | Per-worker concurrency limits. |
 | `HistoryLogSerializer` | NDJSON | Optional custom `IHistoryLogSerializer` implementation. |
+| `AutoPurge.TimeToLive` | `7d` | Default TTL after terminal completion. Set to `null` or `Timeout.InfiniteTimeSpan` to disable. Also supports `CompletedTimeToLive`, `FailedTimeToLive`, and `TerminatedTimeToLive` overrides. |
+| `AutoPurge.SweepInterval` / `InitialSweepDelay` | `15m` / `30s` | Partition-0 background fallback sweep interval and post-acquisition delay. |
+| `AutoPurge.MaxInMemoryQueueSize` / `MaxConcurrentDeletes` | `100,000` / `16` | In-memory expiry queue cap and parallel delete concurrency limit per worker. |
 
 ## Performance
 
 See [Performance Benchmarks](benchmarks.md) for throughput, latency, CPU, memory, and estimated Azure Storage cost comparisons against DTFx `AzureStorage`.
+
+## Appendix: Auto-Purge Design Decisions
+
+This appendix summarizes the key trade-offs that shaped the automatic data purge design.
+
+1. **Why an in-SDK auto-purge engine instead of native Azure Blob Storage TTL?**
+   - **Blob Lifecycle Management** supports deleting append blobs, but only at whole-day granularity (`daysAfterModificationGreaterThan`) on a ~24-hour cycle. It cannot enforce minute-level TTLs for short-lived API workflows, cannot distinguish active long-running workflows from terminal ones without extra Blob Index Tags, and does not run in Azurite.
+   - **`Set Blob Expiry` (`?comp=expiry`)** supports minute/millisecond expiration, but Azure restricts it to accounts with Hierarchical Namespace (HNS) enabled (Azure Data Lake Storage Gen2). Standard flat-namespace Blob Storage accounts and Azurite do not support it.
+   - Users can still add a whole-day Blob Lifecycle Management rule as an optional production backstop when all replicas are offline for days.
+
+2. **Why Hybrid (in-memory min-heap + Partition 0 fallback sweep) instead of a durable `purge/` prefix?**
+   - A per-instance durable purge marker (`purge/pNNN/<expireTicks>-<id>`) adds one `PutBlob` write and one `DeleteBlob` per orchestration (259M+ extra write transactions/month at 100 workflows/sec).
+   - The hybrid design adds **0 extra writes** and **0 list calls** on the hot path, scales delete throughput horizontally across all replicas (`Delete Blob` is free and ~5× lighter in RPS than creating and running an orchestration), and recovers crash/restart orphans through a low-frequency Partition 0 sweep that reuses the existing `partitions/p000` lease for single-leader election.
+
+3. **Why keep `instances/<id>.jsonl` flat instead of partitioned (`instances/pNNN/<id>.jsonl`)?**
+   - Control-plane workloads typically use random GUID instance IDs (already evenly spread across Azure Storage key ranges) and stay well below millions of retained blobs.
+   - A flat `instances/` layout lets operators open `instances/<id>.jsonl` directly in Azure Storage Explorer without computing a partition hash, preserves single-prefix `InstanceIdPrefix` queries, and keeps historical instance blobs decoupled from `PartitionCount` to simplify future partition-count resharding.
+
+4. **Why Cosmos DB-inspired logical expiration, stamped `expiresat`, and delayed background GC?**
+   - **No startup impact**: `RecoverPartitionAsync` remains strictly $O(\text{active})$. The Partition 0 sweep waits `InitialSweepDelay` in the background and backs off on HTTP `429`/`503` so foreground API traffic always keeps priority.
+   - **Instant logical expiration**: Hiding terminal blobs once `UtcNow >= expiresat` delivers exact TTL semantics on reads, queries, and deduplication even while background deletion catches up.
+   - **Stamped `expiresat` metadata**: Writing `x-ms-meta-expiresat` during the existing final `SetMetadata` call adds zero extra storage calls, exposes expiration times directly in Storage Explorer, keeps cold clients consistent with workers, and prepares the storage schema for future per-orchestration TTL overrides.
+
+5. **Why disallow `TimeSpan.Zero`?**
+   - In multi-replica deployments, `WaitForInstanceCompletionAsync` does not always resolve from local worker memory (for example, explicit caller-supplied instance IDs hashed to another replica, partition failovers, replica counts above `PartitionCount`, or fast completions finishing before the waiter attaches). Deleting immediately on completion would cause remote pollers to observe `null` and wait until timeout. Requiring a strictly positive TTL avoids this race.

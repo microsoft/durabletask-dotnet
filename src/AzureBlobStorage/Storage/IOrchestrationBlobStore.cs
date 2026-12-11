@@ -148,7 +148,8 @@ internal sealed record BlobPropertiesData(
 internal sealed record BlobListItemData(
     string Name,
     IReadOnlyDictionary<string, string> Metadata,
-    bool IsLeased = false);
+    bool IsLeased = false,
+    string? ETag = null);
 
 internal sealed record BlobListPageData(
     IReadOnlyList<BlobListItemData> Items,
@@ -158,6 +159,9 @@ internal sealed class BlobAlreadyExistsException(string message, Exception? inne
     : Exception(message, inner);
 
 internal sealed class BlobLeaseFencedException(string message, Exception? inner = null)
+    : Exception(message, inner);
+
+internal sealed class BlobThrottledException(string message, Exception? inner = null)
     : Exception(message, inner);
 
 /// <summary>
@@ -484,7 +488,8 @@ internal static class BlobNaming
         DateTimeOffset createdAt,
         DateTimeOffset lastUpdatedAt,
         IReadOnlyDictionary<string, string>? tags,
-        long? epoch = null)
+        long? epoch = null,
+        DateTimeOffset? expiresAt = null)
     {
         Dictionary<string, string> metadata = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -499,6 +504,11 @@ internal static class BlobNaming
         if (epoch is { } epochVal)
         {
             metadata["epoch"] = epochVal.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (expiresAt is { } expiresAtVal)
+        {
+            metadata["expiresat"] = expiresAtVal.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
         }
 
         if (!string.IsNullOrEmpty(version))
@@ -604,6 +614,11 @@ internal static class BlobNaming
                 ? parsedEpoch
                 : 0;
 
+        DateTimeOffset? expiresAt = TryGetCaseInsensitive(metadata, "expiresat", out string? rawExpiresAt)
+            && DateTimeOffset.TryParse(rawExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedExpiresAt)
+                ? parsedExpiresAt
+                : null;
+
         summary = new InstanceMetadataSummary(
             instanceId,
             name,
@@ -613,7 +628,8 @@ internal static class BlobNaming
             createdAt,
             lastUpdatedAt,
             tags,
-            epoch);
+            epoch,
+            expiresAt);
         return true;
     }
 
@@ -656,7 +672,8 @@ internal sealed record InstanceMetadataSummary(
     DateTimeOffset CreatedAt,
     DateTimeOffset LastUpdatedAt,
     IReadOnlyDictionary<string, string> Tags,
-    long Epoch = 0)
+    long Epoch = 0,
+    DateTimeOffset? ExpiresAt = null)
 {
     public OrchestrationMetadata ToOrchestrationMetadata(
         bool includeInputsAndOutputs = false,

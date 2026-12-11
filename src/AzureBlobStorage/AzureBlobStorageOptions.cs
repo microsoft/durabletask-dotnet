@@ -187,6 +187,12 @@ public sealed class AzureBlobStorageOptions
     public BlobClientOptions? BlobClientOptions { get; set; }
 
     /// <summary>
+    /// Gets the automatic Time-to-Live (TTL) purge configuration for terminal orchestration instances.
+    /// Auto-purge is disabled by default until a positive TTL is configured.
+    /// </summary>
+    public AutoPurgeOptions AutoPurge { get; } = new();
+
+    /// <summary>
     /// Gets the effective <see cref="IHistoryLogSerializer"/>.
     /// </summary>
     internal IHistoryLogSerializer EffectiveSerializer => this.HistoryLogSerializer ?? NdjsonHistoryLogSerializer.Default;
@@ -297,5 +303,6 @@ public sealed class AzureBlobStorageOptions
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.WaitPollingInterval, TimeSpan.Zero, nameof(this.WaitPollingInterval));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.RecoveryRetryInterval, TimeSpan.Zero, nameof(this.RecoveryRetryInterval));
         ArgumentNullException.ThrowIfNull(this.TimeProvider, nameof(this.TimeProvider));
+        this.AutoPurge.Validate();
     }
 }

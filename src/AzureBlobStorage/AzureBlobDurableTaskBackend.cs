@@ -173,6 +173,12 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
             this.inboxPollLoopTask = Task.Run(() => this.RunInboxPollLoopAsync(linkedCts.Token), CancellationToken.None);
             this.idleEvictionLoopTask = Task.Run(() => this.RunIdleEvictionLoopAsync(linkedCts.Token), CancellationToken.None);
             this.recoveryRetryLoopTask = Task.Run(() => this.RunRecoveryRetryLoopAsync(linkedCts.Token), CancellationToken.None);
+            if (this.options.AutoPurge.IsEnabled)
+            {
+                this.autoPurgeQueueLoopTask = Task.Run(() => this.RunAutoPurgeQueueLoopAsync(linkedCts.Token), CancellationToken.None);
+                this.autoPurgeSweepLoopTask = Task.Run(() => this.RunAutoPurgeSweepLoopAsync(linkedCts.Token), CancellationToken.None);
+            }
+
             this.workerReadyTcs.TrySetResult();
         }
         catch (Exception ex)
@@ -211,6 +217,8 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
             Interlocked.Exchange(ref this.inboxPollLoopTask, null),
             Interlocked.Exchange(ref this.idleEvictionLoopTask, null),
             Interlocked.Exchange(ref this.recoveryRetryLoopTask, null),
+            Interlocked.Exchange(ref this.autoPurgeQueueLoopTask, null),
+            Interlocked.Exchange(ref this.autoPurgeSweepLoopTask, null),
         ];
 
         foreach (Task? bgTask in bgTasks)
@@ -227,6 +235,7 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
             }
         }
 
+        this.ClearAutoPurgeQueue();
         await this.ReleaseAllOwnedPartitionsAsync(releaseLeasesInStorage: true).ConfigureAwait(false);
         await this.StopWorkerPresenceAsync().ConfigureAwait(false);
         cts?.Dispose();
@@ -252,6 +261,8 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
         this.orchestrationConcurrency.Dispose();
         this.activityConcurrency.Dispose();
         this.inboxWakeSignal.Dispose();
+        this.purgeQueueWakeSignal.Dispose();
+        this.purgeSweepWakeSignal.Dispose();
         this.disposeCts.Dispose();
     }
 

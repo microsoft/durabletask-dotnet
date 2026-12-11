@@ -144,6 +144,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                 .ConfigureAwait(false);
             if (existingProps is not null
                 && BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary)
+                && !this.IsLogicallyExpired(existingSummary)
                 && ShouldDedupe(existingSummary.Status, dedupeStatuses))
             {
                 await this.store.DeleteBlobIfExistsAsync(inboxBlobName, leaseId: null, expectedETag: inboxETag, CancellationToken.None)
@@ -453,6 +454,7 @@ public sealed partial class AzureBlobDurableTaskBackend
         {
             OrchestrationRuntimeStatus existingStatus;
             string? expectedETag = null;
+            bool isLogicallyExpired = false;
             if (this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? ownedState) && !ownedState.IsFenced)
             {
                 // U07: Read durable CommittedStatus (never speculative Status) so uncommitted terminal runs are not overwritten.
@@ -481,13 +483,20 @@ public sealed partial class AzureBlobDurableTaskBackend
                     }
                 }
 
-                existingStatus = BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? summary)
-                    ? summary.Status
-                    : OrchestrationRuntimeStatus.Running;
+                if (BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? summary))
+                {
+                    existingStatus = summary.Status;
+                    isLogicallyExpired = this.IsLogicallyExpired(summary);
+                }
+                else
+                {
+                    existingStatus = OrchestrationRuntimeStatus.Running;
+                }
+
                 expectedETag = existingProps.ETag;
             }
 
-            if (ShouldDedupe(existingStatus, dedupeStatuses))
+            if (!isLogicallyExpired && ShouldDedupe(existingStatus, dedupeStatuses))
             {
                 throw new OrchestrationAlreadyExistsException(
                     $"An orchestration instance with ID '{instanceId}' already exists with status '{existingStatus}'.");
@@ -927,7 +936,9 @@ public sealed partial class AzureBlobDurableTaskBackend
         {
             BlobPropertiesData? props = await this.store.GetPropertiesAsync(instanceBlobName, cancellationToken)
                 .ConfigureAwait(false);
-            if (props is null || !BlobNaming.TryReadMetadataSummary(props.Metadata, out InstanceMetadataSummary? summary))
+            if (props is null
+                || !BlobNaming.TryReadMetadataSummary(props.Metadata, out InstanceMetadataSummary? summary)
+                || this.IsLogicallyExpired(summary))
             {
                 return null;
             }
@@ -983,6 +994,11 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         BlobNaming.TryReadMetadataSummary(download.Metadata, out InstanceMetadataSummary? summary);
+        if (this.IsLogicallyExpired(summary))
+        {
+            return null;
+        }
+
         IReadOnlyList<HistoryLogBatch> batches = this.serializer.Deserialize(download.Content, out _);
         ReconstructedLogState state = ReconstructFromBatches(batches);
 
@@ -1068,6 +1084,11 @@ public sealed partial class AzureBlobDurableTaskBackend
                 if (this.activeInstances.TryGetValue(summary.InstanceId, out ActiveInstanceState? owned) && !owned.IsFenced)
                 {
                     liveOverlay = owned.ToOrchestrationMetadata(includeIo, dataConverter);
+                }
+
+                if (liveOverlay is null && this.IsLogicallyExpired(summary))
+                {
+                    continue;
                 }
 
                 string effectiveId = liveOverlay?.InstanceId ?? summary.InstanceId;
@@ -1174,6 +1195,11 @@ public sealed partial class AzureBlobDurableTaskBackend
                 liveOverlay = owned.ToOrchestrationMetadata(includeIo, dataConverter);
             }
 
+            if (liveOverlay is null && this.IsLogicallyExpired(summary))
+            {
+                continue;
+            }
+
             string effectiveId = liveOverlay?.InstanceId ?? summary.InstanceId;
             OrchestrationRuntimeStatus effectiveStatus = liveOverlay?.RuntimeStatus ?? summary.Status;
             DateTimeOffset effectiveCreatedAt = liveOverlay?.CreatedAt ?? summary.CreatedAt;
@@ -1270,7 +1296,9 @@ public sealed partial class AzureBlobDurableTaskBackend
             .DownloadAsync(this.GetInstanceBlobName(instanceId), this.options.MaxHistoryBlobSizeBytes, cancellationToken)
             .ConfigureAwait(false);
 
-        if (download is null)
+        if (download is null
+            || (BlobNaming.TryReadMetadataSummary(download.Metadata, out InstanceMetadataSummary? historySummary)
+                && this.IsLogicallyExpired(historySummary)))
         {
             throw new ArgumentException($"An orchestration with the instanceId {instanceId} was not found.", nameof(instanceId));
         }
@@ -1418,6 +1446,10 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
 
             BlobNaming.TryReadMetadataSummary(download.Metadata, out InstanceMetadataSummary? summary);
+            if (this.IsLogicallyExpired(summary))
+            {
+                throw new ArgumentException($"An orchestration with the instanceId {instanceId} was not found.", nameof(instanceId));
+            }
             ReconstructedLogState state = ReconstructFromBatches(this.serializer.Deserialize(download.Content, out _));
             ExecutionStartedEvent? started = state.ExecutionStarted;
 

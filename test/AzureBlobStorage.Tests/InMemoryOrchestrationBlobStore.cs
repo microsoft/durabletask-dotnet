@@ -442,7 +442,8 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
                     includeMetadata
                         ? new Dictionary<string, string>(pair.Value.Metadata, StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                    IsLeased: pair.Value.LeaseId is not null && pair.Value.LeaseExpiresAt > now))
+                    IsLeased: pair.Value.LeaseId is not null && pair.Value.LeaseExpiresAt > now,
+                    ETag: pair.Value.ETag))
                 .ToList();
         }
 
@@ -487,7 +488,8 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
                     includeMetadata
                         ? new Dictionary<string, string>(pair.Value.Metadata, StringComparer.OrdinalIgnoreCase)
                         : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                    IsLeased: pair.Value.LeaseId is not null && pair.Value.LeaseExpiresAt > now))
+                    IsLeased: pair.Value.LeaseId is not null && pair.Value.LeaseExpiresAt > now,
+                    ETag: pair.Value.ETag))
                 .ToList();
         }
 

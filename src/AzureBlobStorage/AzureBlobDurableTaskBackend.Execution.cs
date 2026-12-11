@@ -1560,6 +1560,7 @@ public sealed partial class AzureBlobDurableTaskBackend
         // marking blob metadata terminal so a concurrent PurgeInstanceAsync can NEVER erase undelivered outbox messages!
         await this.FlushUndeliveredOutboxAsync(state, cancellationToken).ConfigureAwait(false);
 
+        DateTimeOffset? expiresAt = this.ComputeExpiresAt(finalStatus, commitTime);
         Dictionary<string, string> finalMetadata = BlobNaming.CreateBlobMetadata(
             state.InstanceId,
             state.Name,
@@ -1569,7 +1570,8 @@ public sealed partial class AzureBlobDurableTaskBackend
             state.CreatedAt,
             commitTime,
             state.Tags,
-            state.PartitionEpoch);
+            state.PartitionEpoch,
+            expiresAt);
 
         string newETag = await this.store.SetMetadataAsync(
             state.InstanceBlobName,
@@ -1585,6 +1587,11 @@ public sealed partial class AzureBlobDurableTaskBackend
             leaseId: null,
             expectedETag: state.ActiveBlobETag,
             cancellationToken).ConfigureAwait(false);
+
+        if (expiresAt is { } expireAtUtc)
+        {
+            this.TryEnqueueForAutoPurge(state.InstanceBlobName, newETag, expireAtUtc);
+        }
 
         this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(state.InstanceId, state));
         state.CancelScheduledTimers();

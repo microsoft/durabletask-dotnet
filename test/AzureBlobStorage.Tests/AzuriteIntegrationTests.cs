@@ -297,4 +297,108 @@ public class AzuriteIntegrationTests
             await DeleteContainerAsync(containerName);
         }
     }
+
+    [Fact]
+    public async Task Azurite_AutoPurge_StampsExpiresAtAndDeletesExpiredInstances()
+    {
+        if (!await IsAzuriteAvailableAsync())
+        {
+            return;
+        }
+
+        string containerName = NewTestContainerName();
+        try
+        {
+            // Arrange: Start host with short CompletedTimeToLive and retained FailedTimeToLive.
+            using IHost host = Host.CreateDefaultBuilder()
+                .ConfigureServices(services =>
+                {
+                    services.AddAzureBlobDurableTask(
+                        storage =>
+                        {
+                            storage.ConnectionString = AzuriteConnectionString;
+                            storage.ContainerName = containerName;
+                            storage.AutoPurge.CompletedTimeToLive = TimeSpan.FromMilliseconds(500);
+                            storage.AutoPurge.FailedTimeToLive = Timeout.InfiniteTimeSpan;
+                            storage.AutoPurge.InitialSweepDelay = TimeSpan.FromSeconds(1);
+                            storage.AutoPurge.SweepInterval = TimeSpan.FromSeconds(2);
+                        },
+                        tasks =>
+                        {
+                            tasks.AddOrchestratorFunc("AzOk", _ => Task.FromResult("ok"));
+                            tasks.AddOrchestratorFunc("AzFail", _ => Task.FromException<string>(new InvalidOperationException("err")));
+                        });
+                })
+                .Build();
+
+            await host.StartAsync();
+            try
+            {
+                DurableTaskClient client = host.Services.GetRequiredService<DurableTaskClient>();
+                BlobContainerClient container = new(AzuriteConnectionString, containerName, AzuriteClientOptions);
+
+                // Act: Run a completed and a failed orchestration, plus seed an already-expired orphan blob
+                // to verify the Partition 0 fallback sweep (including BlobItem.Properties.ETag) against live Azurite.
+                string okId = await client.ScheduleNewOrchestrationInstanceAsync("AzOk");
+                string failId = await client.ScheduleNewOrchestrationInstanceAsync("AzFail");
+
+                await client.WaitForInstanceCompletionAsync(okId);
+                await client.WaitForInstanceCompletionAsync(failId);
+
+                string orphanBlobName = BlobNaming.InstanceBlobName("az-orphan-expired");
+                AzureOrchestrationBlobStore rawStore = new(container);
+                DateTimeOffset past = DateTimeOffset.UtcNow.AddMinutes(-5);
+                await rawStore.CreateAppendBlobAsync(
+                    orphanBlobName,
+                    BlobNaming.CreateBlobMetadata(
+                        "az-orphan-expired",
+                        "AzOk",
+                        string.Empty,
+                        "exec-orphan",
+                        OrchestrationRuntimeStatus.Completed,
+                        past.AddMinutes(-1),
+                        past,
+                        tags: null,
+                        epoch: 1,
+                        expiresAt: past),
+                    expectedETag: null,
+                    ifNoneMatch: true,
+                    CancellationToken.None);
+
+                // Wait for both fast-path and fallback-sweep deletions to complete on Azurite.
+                string okBlobName = BlobNaming.InstanceBlobName(okId);
+                string failBlobName = BlobNaming.InstanceBlobName(failId);
+
+                DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+                while (DateTime.UtcNow < deadline)
+                {
+                    bool okExists = await container.GetBlobClient(okBlobName).ExistsAsync();
+                    bool orphanExists = await container.GetBlobClient(orphanBlobName).ExistsAsync();
+                    if (!okExists && !orphanExists)
+                    {
+                        break;
+                    }
+
+                    await Task.Delay(100);
+                }
+
+                // Assert: Completed + orphaned expired blobs are gone; Failed blob remains without expiresat.
+                Assert.False((await container.GetBlobClient(okBlobName).ExistsAsync()).Value);
+                Assert.False((await container.GetBlobClient(orphanBlobName).ExistsAsync()).Value);
+                Assert.True((await container.GetBlobClient(failBlobName).ExistsAsync()).Value);
+                Assert.Null(await client.GetInstanceAsync(okId));
+
+                Azure.Storage.Blobs.Models.BlobProperties failProps = await container.GetBlobClient(failBlobName).GetPropertiesAsync();
+                Assert.False(failProps.Metadata.ContainsKey("expiresat"));
+            }
+            finally
+            {
+                await host.StopAsync();
+            }
+        }
+        finally
+        {
+            await DeleteContainerAsync(containerName);
+        }
+    }
 }

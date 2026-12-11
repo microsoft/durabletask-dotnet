@@ -425,6 +425,11 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             partitionState.MarkReady();
             this.WakeInboxPoller();
+            if (partitionId == 0)
+            {
+                this.NotifyPartition0Acquired();
+            }
+
             return true;
         }
         catch (Exception ex)

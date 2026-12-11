@@ -331,7 +331,8 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
                 ? item.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             bool isLeased = item.Properties?.LeaseStatus == LeaseStatus.Locked;
-            yield return new BlobListItemData(item.Name, metadata, isLeased);
+            string? etag = item.Properties?.ETag?.ToString();
+            yield return new BlobListItemData(item.Name, metadata, isLeased, etag);
         }
     }
 
@@ -356,7 +357,8 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
                     ? item.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 bool isLeased = item.Properties?.LeaseStatus == LeaseStatus.Locked;
-                items.Add(new BlobListItemData(item.Name, metadata, isLeased));
+                string? etag = item.Properties?.ETag?.ToString();
+                items.Add(new BlobListItemData(item.Name, metadata, isLeased, etag));
             }
 
             string? nextToken = string.IsNullOrEmpty(page.ContinuationToken) ? null : page.ContinuationToken;

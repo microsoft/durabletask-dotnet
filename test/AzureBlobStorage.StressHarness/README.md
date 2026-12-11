@@ -143,3 +143,31 @@ Exit codes:
 - `0`: All pass/fail gates succeeded (`RESULT: PASS`).
 - `1`: One or more pass/fail gates failed (`RESULT: FAIL`), such as orchestration errors, orphaned blobs after drain, retained-count mismatch, or excess steady-state heap growth.
 - `2`: Invalid CLI configuration.
+
+## Appendix: Baseline Run Results
+
+The table below records baseline results from full default `backlog` and `endurance` runs on the `v2-experimental` branch (commit `9a0b654`).
+
+- **Environment:** Standard Azure Blob Storage account (Blob Soft Delete disabled), Microsoft Entra ID authentication, Release build on a Windows .NET 10 host.
+
+| Metric | `backlog` (30m load + drain) | `endurance` (1h load + drain) |
+| --- | --- | --- |
+| Result | `PASS` | `PASS` |
+| Total wall time (drain time) | `47m10s` (`15m37s`) | `1h05m43s` (`5m09s`) |
+| Orchestrations succeeded / started | `7,166 / 7,166` (`0` errors) | `13,766 / 13,766` (`0` errors) |
+| Worker chaos restarts | `5` | `5` |
+| Peak `instances/` blobs | `4,737` (in-memory cap `250`) | `1,077` (in-memory cap `100,000`) |
+| Peak managed heap / working set | `59.4 MiB` / `173.8 MiB` | `22.4 MiB` / `129.0 MiB` |
+| Steady-state managed heap Δ | `+4.8 MiB` | `-0.7 MiB` |
+| Quiet latency p50 / p95 / p99 (fast scenarios) | `92.1` / `2,662.0` / `3,770.0 ms` (`n = 3,126`) | `97.6` / `3,359.3` / `4,381.4 ms` (`n = 647`) |
+| ActivePurge latency p50 / p95 / p99 (fast scenarios) | `91.1` / `2,090.6` / `3,507.6 ms` (`n = 2,897`) | `91.1` / `1,673.6` / `3,500.5 ms` (`n = 10,920`) |
+| Azure Storage HTTP total / deletes / lists | `193,088` / `27,215` / `10,785` | `356,130` / `53,550` / `18,189` |
+| HTTP `412` / `429` / `503` / other `5xx` | `181` / `0` / `0` / `0` | `1,629` / `0` / `0` / `0` |
+| Post-drain blobs (`active/` / `inbox/` / `instances/`) | `0` / `0` / `0` | `0` / `0` / `0` |
+
+### Key Observations
+
+- **Foreground latency stability:** Median latency stayed flat during active deletion and Partition 0 sweeps (`92.1 ms` → `91.1 ms` in `backlog`; `97.6 ms` → `91.1 ms` in `endurance`), with zero HTTP `429` or `503` throttling responses.
+- **Spillover and crash recovery:** The `backlog` run spilled thousands of completions above the `250`-item in-memory queue cap, and the Partition 0 fallback sweep drained all `4,737` peak `instances/` blobs to `0` after load stopped.
+- **Defect caught during initial run:** An initial `endurance` run exposed a race during `DeterministicIdReuse` + worker failover where a non-owning worker could delete the partition owner's live `active/pNNN/<id>/<execId>` marker. After fixing active-marker ETag fencing in `AzureBlobDurableTaskBackend.Management.cs`, both full runs completed with zero errors and zero leftover blobs.
+

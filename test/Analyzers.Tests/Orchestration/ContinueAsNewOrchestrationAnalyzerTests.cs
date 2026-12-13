@@ -1053,6 +1053,222 @@ public class MyOrchestrator : TaskOrchestrator<object, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
     }
 
+    [Fact]
+    public async Task TaskOrchestratorRound4BoundedPatternsFiniteForEachAndStoredCallbacks_NoDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    private static readonly Action<int> RecurseNoOp = n =>
+    {
+        if (n > 0)
+        {
+            RecurseNoOp(n - 1);
+        }
+    };
+
+    private static readonly Action AliasA = () => AliasB();
+    private static readonly Action AliasB = () => AliasA();
+
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        int i = 0;
+        for (; i < 5; i++)
+        {
+            await context.CallActivityAsync(""PreDeclaredForStep"", i);
+        }
+
+        foreach (int item in new[] { 1, 2 })
+        {
+            await context.CallActivityAsync(""BatchStep"", item);
+            await context.CreateTimer(TimeSpan.FromSeconds(1), CancellationToken.None);
+        }
+
+        DateTime deadline = context.CurrentUtcDateTime.AddMinutes(5);
+        while (context.CurrentUtcDateTime < deadline)
+        {
+            await context.CallActivityAsync(""DeadlinePoll"", input);
+            await context.CreateTimer(context.CurrentUtcDateTime.AddSeconds(10), CancellationToken.None);
+        }
+
+        int exitCount = 0;
+        while (true)
+        {
+            await context.CallActivityAsync(""BoundedBreakStep"", exitCount);
+            exitCount++;
+            if (exitCount >= 3)
+            {
+                break;
+            }
+        }
+
+        var storedCallbacks = new List<Func<Task>>();
+        int[] items = new[] { 1, 2 };
+        bool buildOnly = false;
+        while (buildOnly)
+        {
+            RecurseNoOp(3);
+            AliasA();
+            storedCallbacks.Add(() => context.CallActivityAsync(""DeferredStep"", input));
+            IEnumerable<Task> unenumerated = items.Select(x => context.CallActivityAsync(""UnmaterializedStep"", x));
+        }
+
+        return ""done"";
+    }
+}
+");
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
+    [Fact]
+    public async Task TaskOrchestratorRound4UnsoundBoundShortcuts_ReportsDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+
+public class RetryOptions
+{
+    public int MaxRetries { get; set; }
+}
+
+public class LoopState
+{
+    public int Limit { get; set; }
+}
+
+public class MyOrchestrator : TaskOrchestrator<int, object>
+{
+    private readonly int zeroStep = 0;
+
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, int stepParam)
+    {
+        RetryOptions options = new RetryOptions { MaxRetries = 3 };
+        {|#0:while|} (options is { MaxRetries: > 0 })
+        {
+            await context.CallActivityAsync(""PatternPoll"", stepParam);
+        }
+
+        int prefixCounter = 0;
+        {|#1:while|} (++prefixCounter != 0)
+        {
+            await context.CallActivityAsync(""PrefixNotEqualsStep"", prefixCounter);
+        }
+
+        LoopState state = new LoopState { Limit = 3 };
+        int mutIdx = 0;
+        {|#2:while|} (mutIdx < state.Limit)
+        {
+            await context.CallActivityAsync(""MutablePropertyBound"", mutIdx);
+            mutIdx++;
+            state.Limit++;
+        }
+
+        var pending = new List<int> { 1, 2 };
+        {|#3:while|} (pending.Count > 0)
+        {
+            if (await context.CallActivityAsync<bool>(""IsComplete"", pending[0]))
+            {
+                pending.RemoveAt(0);
+            }
+
+            void UnusedRemove() => pending.RemoveAt(0);
+        }
+
+        {|#4:while|} (context.CurrentUtcDateTime < context.CurrentUtcDateTime.AddMinutes(1))
+        {
+            await context.CallActivityAsync(""MovingDeadlinePoll"", stepParam);
+            await context.CreateTimer(context.CurrentUtcDateTime.AddSeconds(5), CancellationToken.None);
+        }
+
+        int guardedCount = 0;
+        bool stopFlag = false;
+        {|#5:while|} (true)
+        {
+            await context.CallActivityAsync(""ConditionalBreakPoll"", guardedCount);
+            guardedCount++;
+            if (guardedCount >= 3 && stopFlag)
+            {
+                break;
+            }
+        }
+
+        int resetCount = 0;
+        {|#6:while|} (true)
+        {
+            await context.CallActivityAsync(""ResetBreakPoll"", resetCount);
+            resetCount++;
+            resetCount = 0;
+            if (resetCount >= 3)
+            {
+                break;
+            }
+        }
+
+        int innerWhileRetry = 0;
+        {|#7:while|} (innerWhileRetry < 3)
+        {
+            await context.CallActivityAsync(""InnerWhileFalsePoll"", innerWhileRetry);
+            while (false)
+            {
+                innerWhileRetry++;
+            }
+        }
+
+        int paramStepRetry = 0;
+        {|#8:while|} (paramStepRetry < 3)
+        {
+            await context.CallActivityAsync(""ParamStepPoll"", paramStepRetry);
+            paramStepRetry += stepParam;
+        }
+
+        int zeroFieldRetry = 0;
+        {|#9:while|} (zeroFieldRetry < 3)
+        {
+            await context.CallActivityAsync(""ZeroFieldStepPoll"", zeroFieldRetry);
+            zeroFieldRetry += this.zeroStep;
+        }
+
+        bool deadHelperFlag = false;
+        {|#10:while|} (deadHelperFlag)
+        {
+            await context.CallActivityAsync(""DeadHelperPoll"", stepParam);
+            RegisterDeadBranch(() => context.ContinueAsNew(stepParam));
+        }
+
+        return ""done"";
+    }
+
+    private static void RegisterDeadBranch(Action callback)
+    {
+        if (false)
+        {
+            callback();
+        }
+    }
+}
+");
+        DiagnosticResult[] expected =
+        [
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(2).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(3).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(4).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(5).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(6).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(7).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(8).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(9).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(10).WithArguments("MyOrchestrator"),
+        ];
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

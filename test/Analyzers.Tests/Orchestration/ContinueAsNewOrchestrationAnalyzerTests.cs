@@ -1269,6 +1269,288 @@ public class MyOrchestrator : TaskOrchestrator<int, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
     }
 
+    /// <summary>Only stable bounds and unconditional progress should suppress the warning.</summary>
+    [Theory]
+    [InlineData("int i = 0; (byte)i < 200; i += 128", "")]
+    [InlineData("short i = 0; i < array.Length; i++", "")]
+    [InlineData("int i = 0; i < 5; i += step", "step = 0;")]
+    [InlineData("int i = 0; i < limit; i++", "limit++;")]
+    [InlineData("int i = 0; i < 5; i += this.step", "")]
+    [InlineData("int i = 0; i < state.Limit + 0; i++", "state.Limit++;")]
+    [InlineData("int retry = 0; retry < 5;", "items?.Add(retry++);")]
+    [InlineData("limit++; limit < 5;", "")]
+    public async Task UnreliableCounterProgress_ReportsDiagnosticAsync(string header, string body)
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+
+public class MyOrchestrator : TaskOrchestrator<List<int>, object>
+{
+    private readonly int step = 1;
+    private int Limit
+    {
+        get;
+        set;
+    } = 3;
+
+    public MyOrchestrator()
+    {
+        this.step = 0;
+    }
+
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, List<int> items)
+    {
+        int[] array = new int[40000];
+        int step = 1;
+        int limit = 3;
+        var state = this;
+        {|#0:for|} (" + header + @")
+        {
+            await context.CallActivityAsync(""Poll"");
+            " + body + @"
+        }
+
+        return null;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>Removing an arbitrary item or replenishing a queue is not a reliable drain.</summary>
+    [Fact]
+    public async Task UnreliableCollectionDrains_ReportDiagnosticsAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+
+public class MyOrchestrator : TaskOrchestrator<Queue<int>, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, Queue<int> queue)
+    {
+        {|#0:while|} (queue.Count >= 0)
+        {
+            await context.CallActivityAsync(""Poll"", queue.Dequeue());
+        }
+
+        {|#1:while|} (queue.Count != 3)
+        {
+            await context.CallActivityAsync(""Poll"", queue.Dequeue());
+        }
+
+        {|#2:while|} (queue.Count > 0)
+        {
+            var item = queue.Dequeue();
+            await context.CallActivityAsync(""Poll"", item);
+            for (int i = 0; i < 1; i++)
+            {
+                queue.Enqueue(item);
+            }
+        }
+
+        var pending = new List<int>(queue);
+        int absent = -1;
+        {|#3:while|} (pending.Count > 0)
+        {
+            await context.CallActivityAsync(""Poll"", pending[0]);
+            pending.Remove(absent);
+        }
+
+        return null;
+    }
+}
+");
+        DiagnosticResult[] expected =
+        [
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(2).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(3).WithArguments("MyOrchestrator"),
+        ];
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
+    /// <summary>Looking up a method or returning a deferred query does not execute it.</summary>
+    [Fact]
+    public async Task ReflectionAndUnconsumedSelect_NoDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<int[], object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, int[] input)
+    {
+        var method = typeof(MyOrchestrator).GetMethod(""Poll"");
+        while (input.Length > 0)
+        {
+            _ = BuildTasks(context, input);
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<Task> BuildTasks(TaskOrchestrationContext context, int[] input) =>
+        input.Select(x => context.CallActivityAsync(""Deferred"", x));
+
+    public async Task Poll(TaskOrchestrationContext context)
+    {
+        while (true)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
+    /// <summary>WhenAll enumerates the selector even when the sequence is held in a local.</summary>
+    [Fact]
+    public async Task SplitWhenAll_ReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<int[], object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, int[] items)
+    {
+        {|#0:while|} (items.Length > 0)
+        {
+            var tasks = items.Select(x => context.CallActivityAsync(""Work"", x));
+            await Task.WhenAll(tasks);
+        }
+
+        {|#1:while|} (true)
+        {
+            await Task.WhenAll(BuildTasks(context, items));
+        }
+    }
+
+    private static IEnumerable<Task> BuildTasks(TaskOrchestrationContext context, int[] items) =>
+        items.Select(x => context.CallActivityAsync(""Work"", x));
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(
+            code,
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>Only an invoked local function executes the captured callback.</summary>
+    [Fact]
+    public async Task CapturedCallback_OnlyInvokedLocalFunctionCheckpointsAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<bool, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, bool input)
+    {
+        while (input)
+        {
+            await context.CallActivityAsync(""Poll"");
+            Run(() => context.ContinueAsNew(input));
+        }
+
+        {|#0:while|} (!input)
+        {
+            await context.CallActivityAsync(""Poll"");
+            Register(() => context.ContinueAsNew(input));
+        }
+
+        return null;
+    }
+
+    private static void Run(Action callback)
+    {
+        void Invoke() => callback();
+        Invoke();
+    }
+
+    private static void Register(Action callback)
+    {
+        void Invoke() => callback();
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>Opaque predicates and one-time initializers are not evidence of repeated durable calls.</summary>
+    [Fact]
+    public async Task OpaqueConditionAndForInitializer_NoDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<bool, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, bool input)
+    {
+        while (ShouldContinue(input))
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        for (input = await context.CallActivityAsync<bool>(""Initialize""); input;)
+        {
+            input = false;
+        }
+
+        return null;
+    }
+
+    private static bool ShouldContinue(bool input) => input;
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
+    /// <summary>Follow an invoked helper into its loop, but do not expand recursive calls indefinitely.</summary>
+    [Fact]
+    public async Task CalledHelperLoopAndRecursiveLocalFunction_ReportOnceAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<int, object>
+{
+    public override Task<object> RunAsync(TaskOrchestrationContext context, int input) => PollAsync(context, input);
+
+    private static async Task<object> PollAsync(TaskOrchestrationContext context, int input)
+    {
+        Task StepAsync(int n) => n > 0 ? StepAsync(n - 1) : context.CallActivityAsync(""Work"", input);
+
+        {|#0:while|} (true)
+        {
+            await StepAsync(input);
+        }
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

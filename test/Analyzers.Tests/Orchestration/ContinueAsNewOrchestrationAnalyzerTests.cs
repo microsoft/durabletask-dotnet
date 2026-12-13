@@ -850,6 +850,209 @@ public class MyOrchestrator : TaskOrchestrator<object, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
     }
 
+    [Fact]
+    public async Task TaskOrchestratorBoundedCollectionCountReadonlyAndPostLoopReset_NoDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<List<string>, object>
+{
+    private readonly int maxDeliveryAttempts = 10;
+
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, List<string> workItems)
+    {
+        var items = new[] { ""A"", ""B"" };
+        for (int i = 0; i < items.Length; i++)
+        {
+            await context.CallActivityAsync(""Process"", items[i]);
+        }
+
+        int remaining = 3;
+        while (remaining-- > 0)
+        {
+            await context.CallActivityAsync(""DecrementStep"", remaining);
+        }
+
+        int attempt = 0;
+        while (attempt < 3)
+        {
+            attempt++;
+            await context.CallActivityAsync(""TryStep"", attempt);
+        }
+
+        attempt = 0;
+
+        int deliveryAttempt = 0;
+        while (deliveryAttempt < this.maxDeliveryAttempts)
+        {
+            deliveryAttempt++;
+            if (await context.CallActivityAsync<bool>(""SendWebhook"", deliveryAttempt))
+            {
+                break;
+            }
+        }
+
+        var pending = workItems.Select(w => context.CallActivityAsync<string>(""Resolve"", w)).ToList();
+        while (pending.Count > 0)
+        {
+            var completed = await Task.WhenAny(pending);
+            pending.Remove(completed);
+            await context.CallActivityAsync(""FollowUp"", await completed);
+        }
+
+        const int maxParallel = 15;
+        int nextIndex = 0;
+        var inFlight = new List<Task<bool>>();
+        while (nextIndex < workItems.Count || inFlight.Count > 0)
+        {
+            while (nextIndex < workItems.Count && inFlight.Count < maxParallel)
+            {
+                var item = workItems[nextIndex++];
+                inFlight.Add(context.CallActivityAsync<bool>(""PullData"", item));
+            }
+
+            if (inFlight.Count == 0)
+            {
+                break;
+            }
+
+            var doneTask = await Task.WhenAny(inFlight);
+            inFlight.Remove(doneTask);
+        }
+
+        return ""done"";
+    }
+}
+");
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
+    [Fact]
+    public async Task TaskOrchestratorNarrowingCastConditionalInvokeLinqForwardingAndUnusedFunctions_ReportsDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    private static readonly int[] Items = [1, 2];
+
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        {|#0:for|} (int i = 0; i < 200; i = unchecked((byte)(i + 128)))
+        {
+            await context.CallActivityAsync(""NarrowingStep"", i);
+        }
+
+        Func<Task>? step = () => context.CallActivityAsync(""ConditionalStep"", input);
+        bool pollConditional = false;
+        {|#1:while|} (pollConditional)
+        {
+            await (step?.Invoke() ?? Task.CompletedTask);
+        }
+
+        bool pollLinqHelper = false;
+        {|#2:while|} (pollLinqHelper)
+        {
+            await RunBatch(x => context.CallActivityAsync(""LinqStep"", x));
+        }
+
+        Action checkpoint = () => { };
+        void UnusedAssign()
+        {
+            checkpoint = () => context.ContinueAsNew(input);
+        }
+
+        bool pollUnusedAssign = false;
+        {|#3:while|} (pollUnusedAssign)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            checkpoint();
+        }
+
+        bool pollUnusedCallback = false;
+        {|#4:while|} (pollUnusedCallback)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            RegisterUnused(() => context.ContinueAsNew(input));
+        }
+
+        bool pollDeadIfFalse = false;
+        {|#5:while|} (pollDeadIfFalse)
+        {
+            await context.CallActivityAsync(""Step"", input);
+            if (false)
+            {
+                context.ContinueAsNew(input);
+            }
+        }
+
+        return ""done"";
+    }
+
+    private static Task RunBatch(Func<int, Task> step) => Task.WhenAll(Items.Select(step));
+
+    private static void RegisterUnused(Action callback)
+    {
+        Action unused = () => callback();
+    }
+}
+");
+        DiagnosticResult[] expected =
+        [
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(2).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(3).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(4).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(5).WithArguments("MyOrchestrator"),
+        ];
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, expected);
+    }
+
+    [Fact]
+    public async Task TaskOrchestratorSpeculativeDelegateScanAndReassignedDelegate_NoDiagnostic()
+    {
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        var callbacks = new List<Action>();
+        Action savedCheckpoint = () => context.ContinueAsNew(input);
+        bool runFirst = false;
+        while (runFirst)
+        {
+            await context.CallActivityAsync(""Poll"", input);
+            callbacks.Add(savedCheckpoint);
+            savedCheckpoint();
+        }
+
+        Action reassignedCheckpoint = () => { };
+        bool runSecond = false;
+        while (runSecond)
+        {
+            await context.CallActivityAsync(""Poll"", input);
+            reassignedCheckpoint = () => { };
+            reassignedCheckpoint();
+            reassignedCheckpoint = () => context.ContinueAsNew(input);
+            reassignedCheckpoint();
+        }
+
+        return ""done"";
+    }
+}
+");
+
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

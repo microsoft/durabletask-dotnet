@@ -181,7 +181,7 @@ static class LoopClassifier
             return false;
         }
 
-        IOperation[] writes = loop.Descendants().Where(op => Writes(op, reference.Local)).Take(2).ToArray();
+        IOperation[] writes = CounterWrites(loop, reference.Local).Take(2).ToArray();
         if (writes.Length != 1 || (writes[0] != comparison.LeftOperand && !IsUnconditional(writes[0], loop)))
         {
             return false;
@@ -194,6 +194,51 @@ static class LoopClassifier
                 step.OperatorKind == (ascending ? BinaryOperatorKind.Add : BinaryOperatorKind.Subtract),
             _ => false,
         };
+    }
+
+    static IEnumerable<IOperation> CounterWrites(ILoopOperation loop, ILocalSymbol counter)
+    {
+        // Initializers run once. A local function, however, can reset a captured
+        // counter even when its declaration is outside the repeated portion.
+        Stack<IOperation> pending = new();
+        foreach (IOperation part in loop.ChildOperations)
+        {
+            if (loop is not IForLoopOperation forLoop || !forLoop.Before.Contains(part))
+            {
+                pending.Push(part);
+            }
+        }
+
+        HashSet<IMethodSymbol>? visited = null;
+        while (pending.Count > 0)
+        {
+            IOperation op = pending.Pop();
+            if (op is ILocalFunctionOperation)
+            {
+                continue;
+            }
+
+            if (Writes(op, counter))
+            {
+                yield return op;
+            }
+
+            if (op is IInvocationOperation { TargetMethod.MethodKind: MethodKind.LocalFunction } call)
+            {
+                IMethodSymbol method = call.TargetMethod.OriginalDefinition;
+                visited ??= new(SymbolEqualityComparer.Default);
+                if (visited.Add(method) && method.DeclaringSyntaxReferences.FirstOrDefault() is SyntaxReference declaration &&
+                    call.SemanticModel?.GetOperation(declaration.GetSyntax()) is ILocalFunctionOperation { Body: IBlockOperation body })
+                {
+                    pending.Push(body);
+                }
+            }
+
+            foreach (IOperation child in op.ChildOperations)
+            {
+                pending.Push(child);
+            }
+        }
     }
 
     static bool IsStableLimit(ILoopOperation loop, IOperation limit)
@@ -317,6 +362,6 @@ static class LoopClassifier
             }
             && maximum > 0 && RefersTo(count.Instance, pending) &&
             IsBoundedCounter(fill, check) && IsStableLimit(loop, remaining.RightOperand) &&
-            loop.Descendants().Count(op => Writes(op, index.Local)) == 1 && Drains(loop, pending, fill);
+            CounterWrites(loop, index.Local).Take(2).Count() == 1 && Drains(loop, pending, fill);
     }
 }

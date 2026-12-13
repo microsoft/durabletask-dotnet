@@ -87,8 +87,13 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
                     reportDiagnostic(Diagnostic.Create(Rule, location, orchestrationName));
                 }
             });
-            IOperation? root = semanticModel.GetOperation(methodSyntax);
-            inspector.Visit(root is IAnonymousFunctionOperation lambda ? lambda.Body : root);
+            inspector.Visit(semanticModel.GetOperation(methodSyntax) switch
+            {
+                IAnonymousFunctionOperation lambda => lambda.Body,
+                ILocalFunctionOperation local => local.Body,
+                IOperation root => root,
+                null => null,
+            });
         }
     }
 }

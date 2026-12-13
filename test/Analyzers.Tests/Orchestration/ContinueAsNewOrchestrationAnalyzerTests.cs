@@ -1551,6 +1551,175 @@ public class MyOrchestrator : TaskOrchestrator<int, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
     }
 
+    /// <summary>A local function registered by method group is an orchestrator entry point.</summary>
+    [Fact]
+    public async Task RegisteredLocalFunction_ReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapFuncOrchestrator(@"
+tasks.AddOrchestratorFunc<string>(""Run"", RunAsync);
+
+async Task<string> RunAsync(TaskOrchestrationContext context)
+{
+    {|#0:while|} (true)
+    {
+        await context.CallActivityAsync(""Poll"");
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("Run"));
+    }
+
+    /// <summary>An iterator checkpoints only when its result is enumerated.</summary>
+    [Fact]
+    public async Task IteratorCheckpoint_OnlyDiscardedResultReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+using System.Linq;
+
+public class MyOrchestrator : TaskOrchestrator<bool, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, bool input)
+    {
+        {|#0:while|} (input)
+        {
+            input = await context.CallActivityAsync<bool>(""Poll"");
+            _ = Checkpoint(context, input);
+        }
+
+        while (!input)
+        {
+            input = await context.CallActivityAsync<bool>(""Poll"");
+            foreach (var item in Checkpoint(context, input))
+            {
+                _ = item;
+            }
+        }
+
+        while (true)
+        {
+            input = await context.CallActivityAsync<bool>(""Poll"");
+            _ = Checkpoint(context, input).ToList();
+        }
+    }
+
+    private static IEnumerable<int> Checkpoint(TaskOrchestrationContext context, bool input)
+    {
+        context.ContinueAsNew(input);
+        yield break;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>The activity in a local iterator runs only when the sequence is consumed.</summary>
+    [Fact]
+    public async Task ActivityIterator_OnlyConsumedResultReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+using System.Collections.Generic;
+
+public class MyOrchestrator : TaskOrchestrator<bool, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, bool input)
+    {
+        IEnumerable<Task> Schedule()
+        {
+            yield return context.CallActivityAsync(""Poll"");
+        }
+
+        while (input)
+        {
+            _ = Schedule();
+        }
+
+        {|#0:while|} (true)
+        {
+            var work = Schedule();
+            await Task.WhenAll(work);
+        }
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>A for initializer establishes the starting value but does not advance the counter.</summary>
+    [Fact]
+    public async Task PreviouslyDeclaredForCounter_OnlyMissingProgressReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        int i;
+        for (i = 0; i < 5; i++)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        {|#0:for|} (i = 0; i < 5;)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        return null;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>Only an invoked local function can reset the captured counter during a retry.</summary>
+    [Fact]
+    public async Task CapturedRetryCounter_OnlyInvokedResetReportsDiagnosticAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        int attempt = 0;
+        while (attempt < 5)
+        {
+            void UnusedReset() => attempt = 0;
+            await context.CallActivityAsync(""Poll"");
+            attempt++;
+        }
+
+        int retry = 0;
+        void Reset() => retry = 0;
+        {|#0:while|} (retry < 5)
+        {
+            await context.CallActivityAsync(""Poll"");
+            retry++;
+            Reset();
+        }
+
+        return null;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

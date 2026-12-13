@@ -13,6 +13,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
     readonly HashSet<ISymbol> active = new(SymbolEqualityComparer.Default);
     readonly Dictionary<IParameterSymbol, IOperation> callbacks = new(SymbolEqualityComparer.Default);
     readonly Dictionary<IMethodSymbol, (bool Work, bool Checkpoint)> effects = new(SymbolEqualityComparer.Default);
+    readonly Dictionary<IMethodSymbol, bool> iterators = new(SymbolEqualityComparer.Default);
     bool schedulesWork;
     bool checkpoints;
 
@@ -154,17 +155,39 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             }
         }
 
-        if (this.schedulesWork && !this.checkpoints &&
+        bool loopSchedulesWork = this.schedulesWork;
+        bool loopCheckpoints = this.checkpoints;
+        this.schedulesWork = outerWork || loopSchedulesWork;
+        this.checkpoints = outerCheckpoint || loopCheckpoints;
+
+        if (loopSchedulesWork && !loopCheckpoints &&
             LoopClassifier.Classify(loop, condition, durablePredicate, symbols) == LoopClassifier.Result.PotentiallyUnbounded)
         {
             report(loop.Syntax.GetFirstToken().GetLocation());
         }
-
-        this.schedulesWork |= outerWork;
-        this.checkpoints |= outerCheckpoint;
     }
 
-    void InspectMethod(IMethodSymbol method, IInvocationOperation? call)
+    bool IsIterator(IMethodSymbol method)
+    {
+        if (method.ReturnType.Name is not ("IEnumerable" or "IEnumerator" or "IAsyncEnumerable" or "IAsyncEnumerator"))
+        {
+            return false;
+        }
+
+        // A yield inside a nested function doesn't make its enclosing method an iterator.
+        if (!this.iterators.TryGetValue(method, out bool iterator))
+        {
+            iterator = method.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax())
+                .Any(root => root.DescendantNodes(node => node == root ||
+                    node is not (LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax))
+                    .OfType<YieldStatementSyntax>().Any());
+            this.iterators[method] = iterator;
+        }
+
+        return iterator;
+    }
+
+    void InspectMethod(IMethodSymbol method, IInvocationOperation? call, bool enumerate = false)
     {
         if (IsContextMethod(method, symbols))
         {
@@ -175,6 +198,10 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         }
 
         method = method.OriginalDefinition;
+        if (method.DeclaringSyntaxReferences.IsEmpty || (!enumerate && this.IsIterator(method)))
+        {
+            return;
+        }
 
         // Repeated calls through a diamond-shaped helper graph should not rewalk
         // every path. A captured or supplied callback can change the result.
@@ -187,7 +214,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             return;
         }
 
-        if (method.DeclaringSyntaxReferences.IsEmpty || !this.active.Add(method))
+        if (!this.active.Add(method))
         {
             return;
         }
@@ -207,14 +234,11 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             }
         }
 
-        foreach (SyntaxReference declaration in method.DeclaringSyntaxReferences)
+        foreach (SyntaxReference declaration in method.DeclaringSyntaxReferences.Where(d => compilation.ContainsSyntaxTree(d.SyntaxTree)))
         {
-            if (compilation.ContainsSyntaxTree(declaration.SyntaxTree))
-            {
-                SemanticModel model = compilation.GetSemanticModel(declaration.SyntaxTree);
-                IOperation? body = model.GetOperation(declaration.GetSyntax());
-                this.Visit(body is ILocalFunctionOperation local ? local.Body : body);
-            }
+            SemanticModel model = compilation.GetSemanticModel(declaration.SyntaxTree);
+            IOperation? body = model.GetOperation(declaration.GetSyntax());
+            this.Visit(body is ILocalFunctionOperation local ? local.Body : body);
         }
 
         foreach (IParameterSymbol parameter in method.Parameters)
@@ -274,6 +298,9 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
                     this.FollowCallback(argument.Value, enumerate: true);
                 }
 
+                break;
+            case IInvocationOperation iterator when enumerate && this.IsIterator(iterator.TargetMethod.OriginalDefinition):
+                this.InspectMethod(iterator.TargetMethod, iterator, enumerate: true);
                 break;
             case IInvocationOperation helper when enumerate:
                 this.FollowReturnedQuery(helper.TargetMethod.OriginalDefinition);

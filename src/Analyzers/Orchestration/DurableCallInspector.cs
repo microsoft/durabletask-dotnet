@@ -155,6 +155,8 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             }
         }
 
+        // The inner loop's work counts toward the outer loop, but a ContinueAsNew
+        // outside the inner loop must not suppress a warning inside it.
         bool loopSchedulesWork = this.schedulesWork;
         bool loopCheckpoints = this.checkpoints;
         this.schedulesWork = outerWork || loopSchedulesWork;

@@ -6,7 +6,19 @@ using Microsoft.CodeAnalysis.Operations;
 
 namespace Microsoft.DurableTask.Analyzers.Orchestration;
 
-/// <summary>Recognizes common orchestration loops, not arbitrary termination proofs.</summary>
+/// <summary>Classifies common orchestration loops without trying to prove termination.</summary>
+/// <remarks>
+/// <para>
+/// <see cref="Result.Bounded"/> covers familiar patterns such as retry counters,
+/// collection drains and monitors with a deadline. It does not guarantee small histories.
+/// </para>
+/// <para>
+/// Only <see cref="Result.PotentiallyUnbounded"/> loops are candidates for DURABLE0011.
+/// The caller also checks for durable work and the absence of <c>ContinueAsNew</c>.
+/// We leave unfamiliar conditions <see cref="Result.Unknown"/> to avoid noisy warnings,
+/// unless evaluating the condition itself schedules durable work.
+/// </para>
+/// </remarks>
 static class LoopClassifier
 {
     const int MaxBoundedLoopConstant = 1000;
@@ -25,6 +37,7 @@ static class LoopClassifier
             return Result.Bounded;
         }
 
+        // Even an empty loop can grow history: while (!await PollAsync(context)).
         Result result = ClassifyCondition(loop, condition, symbols);
         return result == Result.Unknown && durablePredicate ? Result.PotentiallyUnbounded : result;
     }
@@ -50,6 +63,9 @@ static class LoopClassifier
                 {
                     Result left = ClassifyCondition(loop, binary.LeftOperand, symbols);
                     Result right = ClassifyCondition(loop, binary.RightOperand, symbols);
+
+                    // A retry cap stops "retry < 3 && !done". With ||, !done can
+                    // keep the loop running after the cap is reached.
                     if (binary.OperatorKind == BinaryOperatorKind.ConditionalAnd && (left == Result.Bounded || right == Result.Bounded))
                     {
                         return Result.Bounded;
@@ -241,6 +257,8 @@ static class LoopClassifier
         }
     }
 
+    // A stable runtime limit need not be small. MaxBoundedLoopConstant filters
+    // constant bounds, not the number of iterations or the size of the history.
     static bool IsStableLimit(ILoopOperation loop, IOperation limit)
     {
         if (limit.Type?.SpecialType != SpecialType.System_Int32)
@@ -331,6 +349,8 @@ static class LoopClassifier
         return drains && (fill == null || adds);
     }
 
+    // Remove can return false without shrinking the list. Recognize the common
+    // case where the item came from awaiting WhenAny on that same list.
     static bool RemovesCompletedTask(ILoopOperation loop, ISymbol collection, IInvocationOperation remove)
     {
         return remove.Arguments[0].Value is ILocalReferenceOperation completed &&
@@ -344,8 +364,20 @@ static class LoopClassifier
 
     static bool IsBoundedFanOut(ILoopOperation loop, IBinaryOperation condition)
     {
-        // A capped inner loop advances the outer index and adds to the same
-        // task list from which the outer loop removes a WhenAny winner.
+        // The concurrency cap limits work in flight, not total work. Each refill
+        // advances through a finite input, then the outer loop drains the remaining tasks:
+        //
+        // const int maxParallel = 15;
+        // while (next < items.Count || pending.Count > 0)
+        // {
+        //     while (next < items.Count && pending.Count < maxParallel)
+        //     {
+        //         pending.Add(ProcessAsync(items[next++]));
+        //     }
+        //
+        //     var completed = await Task.WhenAny(pending);
+        //     pending.Remove(completed);
+        // }
         return condition.LeftOperand is IBinaryOperation { LeftOperand: ILocalReferenceOperation index } remaining &&
             DrainTarget(condition.RightOperand) is ISymbol pending &&
             loop.Body is IBlockOperation { Operations.Length: > 0 } body &&

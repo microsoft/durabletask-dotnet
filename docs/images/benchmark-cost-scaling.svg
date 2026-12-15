@@ -31,18 +31,18 @@
   <!-- Hello Cities -->
   <text x="166" y="114" text-anchor="end" class="group">Hello Cities</text>
   <text x="166" y="129" text-anchor="end" class="val-muted">5 sequential</text>
-  <rect x="176" y="96" width="175" height="19" rx="4" class="bar-v2" />
-  <text x="357" y="110" class="val">$0.204  (6.0 HTTP/orch)</text>
+  <rect x="176" y="96" width="176" height="19" rx="4" class="bar-v2" />
+  <text x="358" y="110" class="val">$0.205  (6.0 HTTP/orch)</text>
   <rect x="176" y="119" width="179" height="19" rx="4" class="bar-dtfx" />
   <text x="361" y="133" class="val-muted">$0.208  (69 HTTP/orch)</text>
 
   <!-- Fan-Out 10x -->
   <text x="166" y="179" text-anchor="end" class="group">Fan-Out 10×</text>
   <text x="166" y="194" text-anchor="end" class="val-muted">10 concurrent</text>
-  <rect x="176" y="161" width="175" height="19" rx="4" class="bar-v2" />
-  <text x="357" y="175" class="val">$0.204  (6.0 HTTP/orch · 22% cheaper)</text>
-  <rect x="176" y="184" width="224" height="19" rx="4" class="bar-dtfx" />
-  <text x="406" y="198" class="val-muted">$0.261  (82 HTTP/orch)</text>
+  <rect x="176" y="161" width="176" height="19" rx="4" class="bar-v2" />
+  <text x="358" y="175" class="val">$0.205  (6.0 HTTP/orch · 17% cheaper)</text>
+  <rect x="176" y="184" width="211" height="19" rx="4" class="bar-dtfx" />
+  <text x="393" y="198" class="val-muted">$0.246  (76 HTTP/orch)</text>
 
   <!-- Fan-Out 100x -->
   <text x="166" y="244" text-anchor="end" class="group">Fan-Out 100×</text>

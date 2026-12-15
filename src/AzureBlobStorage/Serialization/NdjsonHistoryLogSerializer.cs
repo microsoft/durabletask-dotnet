@@ -568,6 +568,61 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 writer.WriteNumber("timerId", e.TimerId);
                 break;
 
+            case EntityOperationSignaledEvent e:
+                writer.WriteString("requestId", e.RequestId);
+                writer.WriteString("operation", e.Operation);
+                WriteOptionalTimestamp(writer, "scheduledTime", e.ScheduledTime);
+                WriteOptionalString(writer, "input", e.Input);
+                WriteOptionalString(writer, "targetInstanceId", e.TargetInstanceId);
+                break;
+
+            case EntityOperationCalledEvent e:
+                writer.WriteString("requestId", e.RequestId);
+                writer.WriteString("operation", e.Operation);
+                WriteOptionalTimestamp(writer, "scheduledTime", e.ScheduledTime);
+                WriteOptionalString(writer, "input", e.Input);
+                WriteOptionalString(writer, "parentInstanceId", e.ParentInstanceId);
+                WriteOptionalString(writer, "parentExecId", e.ParentExecutionId);
+                WriteOptionalString(writer, "targetInstanceId", e.TargetInstanceId);
+                WriteOptionalString(writer, "criticalSectionId", e.CriticalSectionId);
+                break;
+
+            case EntityOperationCompletedEvent e:
+                writer.WriteString("requestId", e.RequestId);
+                WriteOptionalString(writer, "output", e.Output);
+                break;
+
+            case EntityOperationFailedEvent e:
+                writer.WriteString("requestId", e.RequestId);
+                WriteFailureDetails(writer, "failure", e.FailureDetails);
+                break;
+
+            case EntityLockRequestedEvent e:
+                writer.WriteString("criticalSectionId", e.CriticalSectionId);
+                writer.WritePropertyName("lockSet");
+                writer.WriteStartArray();
+                foreach (string target in e.LockSet)
+                {
+                    writer.WriteStringValue(target);
+                }
+
+                writer.WriteEndArray();
+                writer.WriteNumber("position", e.Position);
+                WriteOptionalString(writer, "parentInstanceId", e.ParentInstanceId);
+                WriteOptionalString(writer, "parentExecId", e.ParentExecutionId);
+                break;
+
+            case EntityLockGrantedEvent e:
+                writer.WriteString("criticalSectionId", e.CriticalSectionId);
+                break;
+
+            case EntityUnlockSentEvent e:
+                writer.WriteString("criticalSectionId", e.CriticalSectionId);
+                WriteOptionalString(writer, "parentInstanceId", e.ParentInstanceId);
+                WriteOptionalString(writer, "parentExecId", e.ParentExecutionId);
+                WriteOptionalString(writer, "targetInstanceId", e.TargetInstanceId);
+                break;
+
             default:
                 throw new NotSupportedException($"Unsupported history event type '{historyEvent.GetType().Name}'.");
         }
@@ -723,6 +778,67 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 Timestamp: timestamp,
                 FireAt: ReadTimestamp(el.GetProperty("fireAt")),
                 TimerId: el.GetProperty("timerId").GetInt32()),
+
+            HistoryEventType.EntityOperationSignaled => new EntityOperationSignaledEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                RequestId: el.GetProperty("requestId").GetString() ?? string.Empty,
+                Operation: el.GetProperty("operation").GetString() ?? string.Empty,
+                ScheduledTime: GetOptionalTimestamp(el, "scheduledTime"),
+                Input: GetOptionalString(el, "input"),
+                TargetInstanceId: GetOptionalString(el, "targetInstanceId")),
+
+            HistoryEventType.EntityOperationCalled => new EntityOperationCalledEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                RequestId: el.GetProperty("requestId").GetString() ?? string.Empty,
+                Operation: el.GetProperty("operation").GetString() ?? string.Empty,
+                ScheduledTime: GetOptionalTimestamp(el, "scheduledTime"),
+                Input: GetOptionalString(el, "input"),
+                ParentInstanceId: GetOptionalString(el, "parentInstanceId"),
+                ParentExecutionId: GetOptionalString(el, "parentExecId"),
+                TargetInstanceId: GetOptionalString(el, "targetInstanceId"))
+            {
+                CriticalSectionId = GetOptionalString(el, "criticalSectionId"),
+            },
+
+            HistoryEventType.EntityOperationCompleted => new EntityOperationCompletedEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                RequestId: el.GetProperty("requestId").GetString() ?? string.Empty,
+                Output: GetOptionalString(el, "output")),
+
+            HistoryEventType.EntityOperationFailed => new EntityOperationFailedEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                RequestId: el.GetProperty("requestId").GetString() ?? string.Empty,
+                FailureDetails: ReadFailureDetails(el, "failure")),
+
+            HistoryEventType.EntityLockRequested => new EntityLockRequestedEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                CriticalSectionId: el.GetProperty("criticalSectionId").GetString() ?? string.Empty,
+                LockSet: ReadStringArray(el, "lockSet") ?? [],
+                Position: el.TryGetProperty("position", out JsonElement posEl) ? posEl.GetInt32() : 0,
+                ParentInstanceId: GetOptionalString(el, "parentInstanceId"))
+            {
+                ParentExecutionId = GetOptionalString(el, "parentExecId"),
+            },
+
+            HistoryEventType.EntityLockGranted => new EntityLockGrantedEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                CriticalSectionId: el.GetProperty("criticalSectionId").GetString() ?? string.Empty),
+
+            HistoryEventType.EntityUnlockSent => new EntityUnlockSentEvent(
+                EventId: eventId,
+                Timestamp: timestamp,
+                CriticalSectionId: el.GetProperty("criticalSectionId").GetString() ?? string.Empty,
+                ParentInstanceId: GetOptionalString(el, "parentInstanceId"),
+                TargetInstanceId: GetOptionalString(el, "targetInstanceId"))
+            {
+                ParentExecutionId = GetOptionalString(el, "parentExecId"),
+            },
 
             _ => throw new NotSupportedException($"Unsupported history event type '{eventType}'."),
         };
@@ -1065,6 +1181,12 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             writer.WriteString("kind", payload.Kind);
             writer.WriteString("targetInstanceId", payload.TargetInstanceId);
             WriteOptionalString(writer, "targetExecutionId", payload.TargetExecutionId);
+            WriteOptionalString(writer, "senderKey", payload.SenderKey);
+            if (payload.SenderSequence > 0)
+            {
+                writer.WriteNumber("senderSeq", payload.SenderSequence);
+            }
+
             if (payload.Recursive)
             {
                 writer.WriteBoolean("recursive", true);
@@ -1089,6 +1211,18 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 foreach (OrchestrationRuntimeStatus status in payload.DedupeStatuses)
                 {
                     writer.WriteStringValue(status.ToString());
+                }
+
+                writer.WriteEndArray();
+            }
+
+            if (payload.LockSet is { Count: > 0 })
+            {
+                writer.WritePropertyName("lockSet");
+                writer.WriteStartArray();
+                foreach (string target in payload.LockSet)
+                {
+                    writer.WriteStringValue(target);
                 }
 
                 writer.WriteEndArray();
@@ -1129,7 +1263,12 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
         {
             throw new InvalidDataException("Inbox message JSON has empty 'messageId', 'kind', or 'targetInstanceId'.");
         }
+
         string? targetExecutionId = GetOptionalString(root, "targetExecutionId");
+        string? senderKey = GetOptionalString(root, "senderKey");
+        long senderSequence = root.TryGetProperty("senderSeq", out JsonElement seqEl) && seqEl.ValueKind == JsonValueKind.Number
+            ? seqEl.GetInt64()
+            : 0;
         bool recursive = GetOptionalBool(root, "recursive");
 
         // V08: Translate nested missing/malformed JSON field errors into InvalidDataException so malformed blobs are quarantined cleanly.
@@ -1149,6 +1288,11 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             throw new InvalidDataException("Inbox message contains a malformed nested history event.", ex);
         }
 
+        if (!MessageKinds.IsKnown(kind))
+        {
+            throw new UnknownInboxMessageKindException($"Unknown inbox message kind '{kind}'.");
+        }
+
         // V08: Reject malformed envelopes missing their required kind-specific payload instead of silently dropping them.
         if (string.Equals(kind, MessageKinds.StartOrchestration, StringComparison.Ordinal))
         {
@@ -1157,31 +1301,16 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
                 throw new InvalidDataException("StartOrchestration inbox message is missing a valid 'startEvent' object.");
             }
         }
-        else if (kind is MessageKinds.RaiseEvent or MessageKinds.Terminate or MessageKinds.Suspend or MessageKinds.Resume or MessageKinds.SubOrchestrationCompletion)
+        else
         {
             if (ev is null)
             {
                 throw new InvalidDataException($"Inbox message of kind '{kind}' is missing a valid 'event' object.");
             }
         }
-        else
-        {
-            throw new InvalidDataException($"Unknown inbox message kind '{kind}'.");
-        }
 
-        List<OrchestrationRuntimeStatus>? dedupeStatuses = null;
-        if (root.TryGetProperty("dedupeStatuses", out JsonElement dedupeEl) && dedupeEl.ValueKind == JsonValueKind.Array)
-        {
-            dedupeStatuses = new List<OrchestrationRuntimeStatus>(dedupeEl.GetArrayLength());
-            foreach (JsonElement item in dedupeEl.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.String
-                    && Enum.TryParse(item.GetString(), ignoreCase: true, out OrchestrationRuntimeStatus parsed))
-                {
-                    dedupeStatuses.Add(parsed);
-                }
-            }
-        }
+        List<OrchestrationRuntimeStatus>? dedupeStatuses = ReadDedupeStatuses(root);
+        List<string>? lockSet = ReadStringArray(root, "lockSet");
 
         return new InboxMessagePayload(
             messageId,
@@ -1191,16 +1320,30 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             ev,
             startEv,
             recursive,
-            dedupeStatuses);
+            dedupeStatuses,
+            senderKey,
+            senderSequence,
+            lockSet);
     }
 
-    static void WriteOutboxMessage(Utf8JsonWriter writer, OutboxMessageRecord msg)
+    internal static void WriteOutboxMessage(Utf8JsonWriter writer, OutboxMessageRecord msg)
     {
         writer.WriteStartObject();
         writer.WriteString("messageId", msg.MessageId);
         writer.WriteString("kind", msg.Kind);
         writer.WriteString("targetInstanceId", msg.TargetInstanceId);
         WriteOptionalString(writer, "targetExecutionId", msg.TargetExecutionId);
+        WriteOptionalString(writer, "senderKey", msg.SenderKey);
+        if (msg.SenderSequence > 0)
+        {
+            writer.WriteNumber("senderSeq", msg.SenderSequence);
+        }
+
+        if (msg.SourceEpoch > 0)
+        {
+            writer.WriteNumber("sourceEpoch", msg.SourceEpoch);
+        }
+
         if (msg.Recursive)
         {
             writer.WriteBoolean("recursive", true);
@@ -1218,15 +1361,46 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             WriteHistoryEvent(writer, msg.StartEvent);
         }
 
+        if (msg.LockSet is { Count: > 0 })
+        {
+            writer.WritePropertyName("lockSet");
+            writer.WriteStartArray();
+            foreach (string target in msg.LockSet)
+            {
+                writer.WriteStringValue(target);
+            }
+
+            writer.WriteEndArray();
+        }
+
+        if (msg.DedupeStatuses is not null)
+        {
+            writer.WritePropertyName("dedupeStatuses");
+            writer.WriteStartArray();
+            foreach (OrchestrationRuntimeStatus status in msg.DedupeStatuses)
+            {
+                writer.WriteStringValue(status.ToString());
+            }
+
+            writer.WriteEndArray();
+        }
+
         writer.WriteEndObject();
     }
 
-    static OutboxMessageRecord ReadOutboxMessage(JsonElement el)
+    internal static OutboxMessageRecord ReadOutboxMessage(JsonElement el)
     {
         string messageId = el.GetProperty("messageId").GetString() ?? string.Empty;
         string kind = el.GetProperty("kind").GetString() ?? string.Empty;
         string targetInstanceId = el.GetProperty("targetInstanceId").GetString() ?? string.Empty;
         string? targetExecutionId = GetOptionalString(el, "targetExecutionId");
+        string? senderKey = GetOptionalString(el, "senderKey");
+        long senderSequence = el.TryGetProperty("senderSeq", out JsonElement seqEl) && seqEl.ValueKind == JsonValueKind.Number
+            ? seqEl.GetInt64()
+            : 0;
+        long sourceEpoch = el.TryGetProperty("sourceEpoch", out JsonElement epEl) && epEl.ValueKind == JsonValueKind.Number
+            ? epEl.GetInt64()
+            : 0;
         bool recursive = GetOptionalBool(el, "recursive");
 
         HistoryEvent? ev = el.TryGetProperty("event", out JsonElement evEl) && evEl.ValueKind == JsonValueKind.Object
@@ -1235,8 +1409,56 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
         ExecutionStartedEvent? startEv = el.TryGetProperty("startEvent", out JsonElement startEl) && startEl.ValueKind == JsonValueKind.Object
             ? ReadHistoryEvent(startEl) as ExecutionStartedEvent
             : null;
+        List<string>? lockSet = ReadStringArray(el, "lockSet");
+        List<OrchestrationRuntimeStatus>? dedupeStatuses = ReadDedupeStatuses(el);
 
-        return new OutboxMessageRecord(messageId, kind, targetInstanceId, targetExecutionId, ev, startEv, recursive);
+        return new OutboxMessageRecord(messageId, kind, targetInstanceId, targetExecutionId, ev, startEv, recursive)
+        {
+            SenderKey = senderKey,
+            SenderSequence = senderSequence,
+            LockSet = lockSet,
+            DedupeStatuses = dedupeStatuses,
+            SourceEpoch = sourceEpoch,
+        };
+    }
+
+    static List<string>? ReadStringArray(JsonElement el, string name)
+    {
+        if (!el.TryGetProperty(name, out JsonElement arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        List<string> list = new(arr.GetArrayLength());
+        foreach (JsonElement item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+            {
+                list.Add(s);
+            }
+        }
+
+        return list;
+    }
+
+    static List<OrchestrationRuntimeStatus>? ReadDedupeStatuses(JsonElement root)
+    {
+        if (!root.TryGetProperty("dedupeStatuses", out JsonElement dedupeEl) || dedupeEl.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        List<OrchestrationRuntimeStatus> dedupeStatuses = new(dedupeEl.GetArrayLength());
+        foreach (JsonElement item in dedupeEl.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String
+                && Enum.TryParse(item.GetString(), ignoreCase: true, out OrchestrationRuntimeStatus parsed))
+            {
+                dedupeStatuses.Add(parsed);
+            }
+        }
+
+        return dedupeStatuses;
     }
 
     static DateTimeOffset? GetOptionalTimestamp(JsonElement el, string name)
@@ -1246,6 +1468,8 @@ public sealed class NdjsonHistoryLogSerializer : IHistoryLogSerializer
             : null;
     }
 }
+
+internal sealed class UnknownInboxMessageKindException(string message) : Exception(message);
 
 /// <summary>
 /// Internal payload persisted inside <c>active/pNNN/{encodedInstanceId}/{encodedExecutionId}</c> marker blobs for
@@ -1271,7 +1495,10 @@ internal sealed record InboxMessagePayload(
     HistoryEvent? Event = null,
     ExecutionStartedEvent? StartEvent = null,
     bool Recursive = false,
-    IReadOnlyList<OrchestrationRuntimeStatus>? DedupeStatuses = null);
+    IReadOnlyList<OrchestrationRuntimeStatus>? DedupeStatuses = null,
+    string? SenderKey = null,
+    long SenderSequence = 0,
+    IReadOnlyList<string>? LockSet = null);
 
 internal static class MessageKinds
 {
@@ -1281,4 +1508,30 @@ internal static class MessageKinds
     public const string Suspend = "suspend";
     public const string Resume = "resume";
     public const string SubOrchestrationCompletion = "sub-completed";
+    public const string EntitySignal = "entity-signal";
+    public const string EntityCall = "entity-call";
+    public const string EntityLockRequest = "entity-lock-request";
+    public const string EntityUnlock = "entity-unlock";
+    public const string EntityCallResponse = "entity-call-response";
+    public const string EntityLockGranted = "entity-lock-granted";
+
+    public static bool IsKnown(string kind)
+        => kind is StartOrchestration
+            or RaiseEvent
+            or Terminate
+            or Suspend
+            or Resume
+            or SubOrchestrationCompletion
+            or EntitySignal
+            or EntityCall
+            or EntityLockRequest
+            or EntityUnlock
+            or EntityCallResponse
+            or EntityLockGranted;
+
+    public static bool IsEntityTargetKind(string kind)
+        => kind is EntitySignal
+            or EntityCall
+            or EntityLockRequest
+            or EntityUnlock;
 }

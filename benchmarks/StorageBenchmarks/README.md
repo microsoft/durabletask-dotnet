@@ -15,6 +15,19 @@ This project compares `Microsoft.DurableTask.AzureBlobStorage` (v2) against Dura
 
 1. **`hello-cities`**: 5 sequential activities (`Tokyo`, `Seattle`, `London`, `Paris`, `Sydney`), comparable to the Netherite Hello Cities benchmark.
 2. **`fan-out`**: `N` concurrent activities (default `10`; supports `10` to `100`) awaited with `Task.WhenAll` and summed.
+3. **`entity-signals`** (`blob` / `dtfx`): `N` concurrent client `SignalEntity` calls (default `1,000`) across 16 counter entities, measuring batched drain and entity state commits.
+4. **`entity-calls`** (`blob` / `dtfx`): `N` concurrent orchestrations (default `500`), each issuing 2 sequential two-way `CallEntity` operations (`Add(1)`, `Add(2)`).
+5. **`entity-locked-transfers`** (`blob` / `dtfx`): `N` concurrent orchestrations (default `250`), each locking 2 of 16 shared account entities in canonical order, executing debit/credit calls, and verifying unlock completion and net-zero balance conservation.
+
+Run the 5-iteration interleaved entity comparison against DTFx `AzureStorage`:
+
+```powershell
+.\benchmarks\StorageBenchmarks\run-benchmarks.ps1 `
+  -Providers blob,dtfx `
+  -Scenarios entity-signals,entity-calls,entity-locked-transfers `
+  -Iterations 5 `
+  -SkipStorageLogAudit
+```
 
 ## Prerequisites
 

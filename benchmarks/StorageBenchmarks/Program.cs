@@ -31,9 +31,9 @@ internal static class Program
 
         BenchmarkResult result = options.Provider switch
         {
-            "blob" or "azure-blob-v2" => await BlobBenchmarkRunner.RunAsync(options, transport, cts.Token).ConfigureAwait(false),
+            "blob" or "azure-blob-v2" or "blob-inbox" or "azure-blob-v2-inbox" => await BlobBenchmarkRunner.RunAsync(options, transport, cts.Token).ConfigureAwait(false),
             "dtfx" or "dtfx-azurestorage" => await DtfxBenchmarkRunner.RunAsync(options, transport, cts.Token).ConfigureAwait(false),
-            _ => throw new ArgumentException($"Unknown provider '{options.Provider}'. Use 'blob' or 'dtfx'."),
+            _ => throw new ArgumentException($"Unknown provider '{options.Provider}'. Use 'blob', 'blob-inbox', or 'dtfx'."),
         };
 
         string json = JsonSerializer.Serialize(result, JsonOptions);
@@ -143,10 +143,13 @@ internal static class Program
             }
         }
 
-        if (scenario is not ("hello-cities" or "fan-out"))
+        if (scenario is not ("hello-cities" or "fan-out" or "entity-signals" or "entity-calls" or "entity-locked-transfers"))
         {
-            throw new ArgumentException($"Unknown scenario '{scenario}'. Use 'hello-cities' or 'fan-out'.");
+            throw new ArgumentException(
+                $"Unknown scenario '{scenario}'. Use 'hello-cities', 'fan-out', 'entity-signals', 'entity-calls', or 'entity-locked-transfers'.");
         }
+
+        bool enableLocalFastPath = provider is not ("blob-inbox" or "azure-blob-v2-inbox");
 
         return new BenchmarkOptions(
             provider,
@@ -163,7 +166,8 @@ internal static class Program
             dtfxExtendedSessions,
             dtfxMaxQueuePollingMs,
             dtfxStatusPollMs,
-            outputJson);
+            outputJson,
+            enableLocalFastPath);
     }
 
     static (Uri Blob, Uri Queue, Uri Table) ParseEndpoints(string connectionString)

@@ -157,6 +157,48 @@ public sealed class AzureBlobStorageOptions
     public int MaxConcurrentActivities { get; set; } = 128;
 
     /// <summary>
+    /// Gets or sets the maximum number of durable entities executed concurrently on this worker.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxConcurrentEntities { get; set; } = 64;
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent outbox message deliveries across all orchestrations and entities on this worker.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxConcurrentOutboxDeliveries { get; set; } = 64;
+
+    /// <summary>
+    /// Gets or sets the maximum allowed size in bytes for a single durable entity state blob.
+    /// Defaults to 16 MiB.
+    /// </summary>
+    public long MaxEntityBlobSizeBytes { get; set; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the maximum allowed backlog size in bytes for a locked or slow durable entity before incoming two-way calls fail with backpressure.
+    /// Defaults to 64 MiB.
+    /// </summary>
+    public long MaxEntityBacklogBytes { get; set; } = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the maximum number of entities that a single orchestration critical section can lock simultaneously.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxLockSetSize { get; set; } = 64;
+
+    /// <summary>
+    /// Gets or sets how long client deduplication records and empty entity blobs are retained before cleanup can remove them.
+    /// Defaults to 15 minutes.
+    /// </summary>
+    public TimeSpan EntityDedupeRetention { get; set; } = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Gets or sets whether outbox messages targeting partitions owned by the same worker use the local fast path when safe.
+    /// Defaults to <c>true</c>.
+    /// </summary>
+    internal bool EnableLocalFastPathOutbox { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the polling interval used when waiting for cold instances that are not owned in memory
     /// by this backend instance (for example, from a separate client process or during rolling restart recovery).
     /// Defaults to 100 milliseconds.
@@ -300,6 +342,12 @@ public sealed class AzureBlobStorageOptions
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.IdleInstanceEvictionTimeout, TimeSpan.Zero, nameof(this.IdleInstanceEvictionTimeout));
         ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentOrchestrations, 1, nameof(this.MaxConcurrentOrchestrations));
         ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentActivities, 1, nameof(this.MaxConcurrentActivities));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentEntities, 1, nameof(this.MaxConcurrentEntities));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxConcurrentOutboxDeliveries, 1, nameof(this.MaxConcurrentOutboxDeliveries));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxEntityBlobSizeBytes, 64 * 1024L, nameof(this.MaxEntityBlobSizeBytes));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxEntityBacklogBytes, 64 * 1024L, nameof(this.MaxEntityBacklogBytes));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.MaxLockSetSize, 1, nameof(this.MaxLockSetSize));
+        ArgumentOutOfRangeException.ThrowIfLessThan(this.EntityDedupeRetention, TimeSpan.Zero, nameof(this.EntityDedupeRetention));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.WaitPollingInterval, TimeSpan.Zero, nameof(this.WaitPollingInterval));
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(this.RecoveryRetryInterval, TimeSpan.Zero, nameof(this.RecoveryRetryInterval));
         ArgumentNullException.ThrowIfNull(this.TimeProvider, nameof(this.TimeProvider));

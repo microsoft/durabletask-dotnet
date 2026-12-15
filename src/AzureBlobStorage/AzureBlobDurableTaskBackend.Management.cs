@@ -596,6 +596,34 @@ public sealed partial class AzureBlobDurableTaskBackend
                                 $"An orchestration instance with ID '{instanceId}' already exists with status '{previousOwned.CommittedStatus}'.");
                         }
 
+                        // H4: Release any committed entity locks held by the superseded execution before resetting its blob!
+                        List<(string CsId, string? OwnerExecId, string TargetEntity)> heldLocks = CollectUnreleasedLocks(
+                            previousOwned.History,
+                            Math.Min(previousOwned.CommittedHistoryCount, previousOwned.History.Count));
+                        if (heldLocks.Count > 0)
+                        {
+                            DateTimeOffset unlockTime = this.UtcNow();
+                            foreach ((string csId, string? ownerExecId, string targetEntity) in heldLocks)
+                            {
+                                EntityUnlockSentEvent unlockEv = new(
+                                    EventId: -1,
+                                    Timestamp: unlockTime,
+                                    CriticalSectionId: csId,
+                                    ParentInstanceId: previousOwned.InstanceId,
+                                    TargetInstanceId: targetEntity)
+                                {
+                                    ParentExecutionId = ownerExecId ?? previousOwned.ExecutionId,
+                                };
+                                OutboxMessageRecord unlockOutbox = new(
+                                    MessageId: $"{previousOwned.ExecutionId}-reset-unlock-{Guid.NewGuid():N}",
+                                    Kind: MessageKinds.EntityUnlock,
+                                    TargetInstanceId: targetEntity,
+                                    Event: unlockEv);
+                                await this.DeliverOutboxMessageAsync(unlockOutbox, cancellationToken, allowLocalFastPath: false)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+
                         this.activeInstances.TryRemove(new KeyValuePair<string, ActiveInstanceState>(instanceId, previousOwned));
                         expectedETag = previousOwned.ETag;
                         previousOwned.MarkFenced();
@@ -796,15 +824,17 @@ public sealed partial class AzureBlobDurableTaskBackend
                 $"exceeds MaxHistoryBlobSizeBytes ({this.options.MaxHistoryBlobSizeBytes} bytes).");
         }
 
+        string controlInboxBlob = BlobNaming.InboxBlobName(partitionId, now, kind, uniqueSuffix);
         await this.store.UploadBlockBlobAsync(
-            BlobNaming.InboxBlobName(partitionId, now, kind, uniqueSuffix),
+            controlInboxBlob,
             inboxBytes,
             metadata: null,
             ifNoneMatch: false,
             cancellationToken).ConfigureAwait(false);
+        this.TrackLocalUploadedInboxBlob(instanceId, controlInboxBlob);
     }
 
-    async Task DeliverMessageToOwnedPartitionInstanceAsync(
+    async Task<bool> DeliverMessageToOwnedPartitionInstanceAsync(
         OwnedPartitionState partition,
         string instanceId,
         string? targetExecutionId,
@@ -812,7 +842,8 @@ public sealed partial class AzureBlobDurableTaskBackend
         string? messageId,
         bool requireMetadataSync,
         bool recursive,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? lockSetForStrayGrantBounce = null)
     {
         if (partition.IsFenced || this.UtcNow() >= partition.LeaseExpiresAtUtc)
         {
@@ -827,9 +858,19 @@ public sealed partial class AzureBlobDurableTaskBackend
                 .ConfigureAwait(false);
             if (existingProps is null
                 || (BlobNaming.TryReadMetadataSummary(existingProps.Metadata, out InstanceMetadataSummary? existingSummary)
-                    && IsTerminal(existingSummary.Status)))
+                    && (IsTerminal(existingSummary.Status) || this.IsLogicallyExpired(existingSummary))))
             {
-                return;
+                if (historyEvent is EntityLockGrantedEvent strayGrant && lockSetForStrayGrantBounce is { Count: > 0 })
+                {
+                    await this.BounceStrayEntityLockGrantAsync(
+                        strayGrant.CriticalSectionId,
+                        instanceId,
+                        targetExecutionId,
+                        lockSetForStrayGrantBounce,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                return true;
             }
 
             // Instance may be cold/unloaded in this partition; attempt to load it from storage.
@@ -848,16 +889,28 @@ public sealed partial class AzureBlobDurableTaskBackend
                     .ConfigureAwait(false);
                 if (verifyProps is not null
                     && (!BlobNaming.TryReadMetadataSummary(verifyProps.Metadata, out InstanceMetadataSummary? verifySummary)
-                        || !IsTerminal(verifySummary.Status)))
+                        || (!IsTerminal(verifySummary.Status) && !this.IsLogicallyExpired(verifySummary))))
                 {
                     throw new BlobLeaseFencedException($"Instance '{instanceId}' could not be loaded on partition {partition.PartitionId}; deferring inbox delivery.");
                 }
 
-                return;
+                if (historyEvent is EntityLockGrantedEvent strayGrant && lockSetForStrayGrantBounce is { Count: > 0 })
+                {
+                    await this.BounceStrayEntityLockGrantAsync(
+                        strayGrant.CriticalSectionId,
+                        instanceId,
+                        targetExecutionId,
+                        lockSetForStrayGrantBounce,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                return true;
             }
         }
 
         TaskCompletionSource commitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? inFlightDuplicateTask = null;
+        bool shouldBounceStrayGrant = false;
         bool bufferedPreStart = false;
         bool shouldStartPreStartFlushLoop = false;
         bool awaitSpeculativeTerminal = false;
@@ -868,37 +921,74 @@ public sealed partial class AzureBlobDurableTaskBackend
                 throw new BlobLeaseFencedException($"Instance '{instanceId}' was fenced before message delivery.");
             }
 
-            // U06: Validate targetExecutionId inside SyncRoot so a concurrent ContinueAsNew generation switch cannot misroute it.
+            // U06 + H6: Validate targetExecutionId inside SyncRoot; bounce stray lock grants for superseded executions!
             if (!string.IsNullOrEmpty(targetExecutionId)
                 && !string.Equals(state.ExecutionId, targetExecutionId, StringComparison.Ordinal))
             {
-                return;
+                if (historyEvent is EntityLockGrantedEvent && lockSetForStrayGrantBounce is { Count: > 0 })
+                {
+                    shouldBounceStrayGrant = true;
+                }
+                else
+                {
+                    return true;
+                }
             }
-
-            if (IsTerminal(state.Status))
+            else if (IsTerminal(state.Status))
             {
                 // T02: Never drop an inbox message on a speculative terminal status until terminal flush is durable!
                 if (state.CompletedTcs.Task.IsCompletedSuccessfully)
                 {
-                    return;
+                    if (historyEvent is EntityLockGrantedEvent && lockSetForStrayGrantBounce is { Count: > 0 })
+                    {
+                        shouldBounceStrayGrant = true;
+                    }
+                    else
+                    {
+                        return true;
+                    }
                 }
-
-                awaitSpeculativeTerminal = true;
+                else
+                {
+                    awaitSpeculativeTerminal = true;
+                }
             }
             else if (!string.IsNullOrEmpty(messageId) && state.ProcessedMessageIds.Contains(messageId))
             {
-                return;
+                return true;
+            }
+            else if (!string.IsNullOrEmpty(messageId) && state.InFlightMessageWaiters.TryGetValue(messageId, out TaskCompletionSource? existingInFlight))
+            {
+                // R3: Duplicate of an in-flight (not yet durably appended) message must join the original waiter!
+                inFlightDuplicateTask = existingInFlight.Task;
             }
             else if (historyEvent is SubOrchestrationInstanceCompletedEvent sc && HasSubOrchestrationCompletion(state, sc.TaskScheduledId))
             {
-                return;
+                return true;
             }
             else if (historyEvent is SubOrchestrationInstanceFailedEvent sf && HasSubOrchestrationCompletion(state, sf.TaskScheduledId))
             {
-                return;
+                return true;
+            }
+            else if (historyEvent is EntityOperationCompletedEvent ec && HasEntityCallResponse(state, ec.RequestId))
+            {
+                return true;
+            }
+            else if (historyEvent is EntityOperationFailedEvent ef && HasEntityCallResponse(state, ef.RequestId))
+            {
+                return true;
+            }
+            else if (historyEvent is EntityLockGrantedEvent lg && HasEntityLockGranted(state, lg.CriticalSectionId))
+            {
+                return true;
             }
             else
             {
+                if (!string.IsNullOrEmpty(messageId))
+                {
+                    state.InFlightMessageWaiters[messageId] = commitTcs;
+                }
+
                 PendingInboxItem item = new(historyEvent, commitTcs, requireMetadataSync, messageId);
                 if (state.IsAwaitingScheduledStart)
                 {
@@ -918,13 +1008,8 @@ public sealed partial class AzureBlobDurableTaskBackend
                     }
                     else
                     {
-                        // T08: Record MessageId, buffer the pre-start event, AND enqueue its unprocessed-input flush
-                        // atomically under SyncRoot so it ALWAYS precedes Turn 1 and deduplicates live redeliveries!
-                        if (!string.IsNullOrEmpty(messageId))
-                        {
-                            state.RecordProcessedMessageId(messageId);
-                        }
-
+                        // T08 & R3: Buffer the pre-start event AND enqueue its unprocessed-input flush atomically
+                        // under SyncRoot; ProcessedMessageIds is updated only after AppendBytesAsync commits!
                         state.PreStartBuffer.Add(new PendingInboxItem(historyEvent, CommitTcs: null, requireMetadataSync, MessageId: null));
 
                         HistoryLogBatch preStartBatch = new([historyEvent], IsUnprocessedInput: true)
@@ -954,12 +1039,39 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
         }
 
+        if (shouldBounceStrayGrant && historyEvent is EntityLockGrantedEvent bouncedGrant && lockSetForStrayGrantBounce is { Count: > 0 })
+        {
+            await this.BounceStrayEntityLockGrantAsync(
+                bouncedGrant.CriticalSectionId,
+                instanceId,
+                targetExecutionId,
+                lockSetForStrayGrantBounce,
+                cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        if (inFlightDuplicateTask is not null)
+        {
+            await inFlightDuplicateTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
         if (awaitSpeculativeTerminal)
         {
             try
             {
                 await state.CompletedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-                return;
+                if (historyEvent is EntityLockGrantedEvent termGrant && lockSetForStrayGrantBounce is { Count: > 0 })
+                {
+                    await this.BounceStrayEntityLockGrantAsync(
+                        termGrant.CriticalSectionId,
+                        instanceId,
+                        targetExecutionId,
+                        lockSetForStrayGrantBounce,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -979,7 +1091,7 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
 
             await commitTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            return true;
         }
 
         this.TriggerTurnLoop(state);
@@ -994,6 +1106,37 @@ public sealed partial class AzureBlobDurableTaskBackend
                 await this.TerminateInstanceCoreAsync(childId, termEv.Input, recursive: true, cancellationToken)
                     .ConfigureAwait(false);
             }
+        }
+
+        return true;
+    }
+
+    async Task BounceStrayEntityLockGrantAsync(
+        string criticalSectionId,
+        string ownerInstanceId,
+        string? ownerExecutionId,
+        IReadOnlyList<string> lockSet,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset now = this.UtcNow();
+        foreach (string targetEntityStr in lockSet)
+        {
+            EntityUnlockSentEvent unlockEv = new(
+                EventId: -1,
+                Timestamp: now,
+                CriticalSectionId: criticalSectionId,
+                ParentInstanceId: ownerInstanceId,
+                TargetInstanceId: targetEntityStr)
+            {
+                ParentExecutionId = ownerExecutionId,
+            };
+            OutboxMessageRecord unlockMsg = new(
+                MessageId: $"bounce-{criticalSectionId}-{Guid.NewGuid():N}",
+                Kind: MessageKinds.EntityUnlock,
+                TargetInstanceId: targetEntityStr,
+                Event: unlockEv);
+            await this.DeliverOutboxMessageAsync(unlockMsg, cancellationToken, allowLocalFastPath: false)
+                .ConfigureAwait(false);
         }
     }
 

@@ -49,6 +49,11 @@ public sealed record EntityOperationCalledEvent(
     string? ParentExecutionId = null,
     string? TargetInstanceId = null) : HistoryEvent(EventId, Timestamp)
 {
+    /// <summary>
+    /// Gets the optional critical section identifier if this call was issued while holding an entity lock.
+    /// </summary>
+    public string? CriticalSectionId { get; init; }
+
     /// <inheritdoc/>
     public override HistoryEventType EventType => HistoryEventType.EntityOperationCalled;
 }
@@ -104,6 +109,11 @@ public sealed record EntityLockRequestedEvent(
     int Position = 0,
     string? ParentInstanceId = null) : HistoryEvent(EventId, Timestamp)
 {
+    /// <summary>
+    /// Gets the optional calling orchestration execution ID.
+    /// </summary>
+    public string? ParentExecutionId { get; init; }
+
     /// <inheritdoc/>
     public override HistoryEventType EventType => HistoryEventType.EntityLockRequested;
 }
@@ -138,6 +148,11 @@ public sealed record EntityUnlockSentEvent(
     string? ParentInstanceId = null,
     string? TargetInstanceId = null) : HistoryEvent(EventId, Timestamp)
 {
+    /// <summary>
+    /// Gets the optional calling orchestration execution ID.
+    /// </summary>
+    public string? ParentExecutionId { get; init; }
+
     /// <inheritdoc/>
     public override HistoryEventType EventType => HistoryEventType.EntityUnlockSent;
 }

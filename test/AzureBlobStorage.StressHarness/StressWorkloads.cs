@@ -3,6 +3,8 @@
 
 using System.Diagnostics;
 using Microsoft.DurableTask.Client;
+using Microsoft.DurableTask.Client.Entities;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.Worker;
 
 namespace Microsoft.DurableTask.AzureBlobStorage.StressHarness;
@@ -14,14 +16,20 @@ namespace Microsoft.DurableTask.AzureBlobStorage.StressHarness;
 internal sealed class StressWorkloads : IDisposable
 {
     const int ReuseSlotCount = 8;
+    internal const int EntityAccountCount = 8;
+    internal const int EntityHotLogCount = 2;
 
     readonly StressOptions options;
     readonly WorkerPoolManager pool;
     readonly MetricsCollector metrics;
     readonly SemaphoreSlim[] reuseSlotLocks;
     readonly long[] reuseSlotGenerations;
+    readonly long[] expectedHotLogTotals = new long[EntityHotLogCount];
 
     long iterationCounter;
+    long entityCleanCounter;
+
+    public long GetExpectedHotLogTotal(int bucket) => Volatile.Read(ref this.expectedHotLogTotals[bucket]);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StressWorkloads"/> class.
@@ -48,9 +56,14 @@ internal sealed class StressWorkloads : IDisposable
     /// </summary>
     public void RegisterTasks(DurableTaskRegistry tasks)
     {
-        // Activities
+        // Activities & Entities
         tasks.AddActivityFunc<string, string>("StepActivity", (_, input) => $"[{input}]");
         tasks.AddActivityFunc<int, int>("SquareActivity", (_, n) => n * n);
+        tasks.AddEntity<StressAccountEntity>("StressAccount");
+        tasks.AddEntity<StressCounterEntity>("StressCounter");
+        tasks.AddEntity<StressScheduledEntity>("StressScheduled");
+        tasks.AddEntity<StressHotLogEntity>("StressHotLog");
+        tasks.AddEntity<StressEphemeralEntity>("StressEphemeral");
 
         // 1. Sequential chain: exercises Beskar pipelining and turn coalescing.
         tasks.AddOrchestratorFunc<string, string>("SequentialChain", async (ctx, seed) =>
@@ -153,6 +166,50 @@ internal sealed class StressWorkloads : IDisposable
 
             return $"reuse:{input.Token}";
         });
+
+        // 9. Multi-entity locked transfer: exercises distributed LockEntitiesAsync, CallEntityAsync,
+        //    Append Blob backlog spill under contention, and conservation of total balance across failover.
+        tasks.AddOrchestratorFunc<EntityTransferInput, bool>("EntityAccountTransfer", async (ctx, input) =>
+        {
+            EntityInstanceId src = new("StressAccount", $"acc-{input.FromIndex}");
+            EntityInstanceId dst = new("StressAccount", $"acc-{input.ToIndex}");
+            await using (await ctx.Entities.LockEntitiesAsync(dst, src))
+            {
+                await ctx.Entities.CallEntityAsync<int>(src, "Add", -input.Amount);
+                await ctx.Entities.CallEntityAsync<int>(dst, "Add", input.Amount);
+                return true;
+            }
+        });
+
+        // 10. Entity signal & call: exercises client SignalEntityAsync, orchestration Signal/Call, and entity state persistence.
+        tasks.AddOrchestratorFunc<EntitySignalCallInput, int>("EntityCounterSignalAndCall", async (ctx, input) =>
+        {
+            EntityInstanceId counterId = new("StressCounter", input.Key);
+            await ctx.Entities.SignalEntityAsync(counterId, "Add", 1);
+            return await ctx.Entities.CallEntityAsync<int>(counterId, "Add", 2);
+        });
+
+        // 11. Entity contention & backlog spill: holds a lock briefly so concurrent non-owner signals spill to backlog/
+        //     and drain FIFO after unlock.
+        tasks.AddOrchestratorFunc<int, int>("EntityContentionBacklog", async (ctx, bucket) =>
+        {
+            EntityInstanceId hotId = new("StressHotLog", $"hot-{bucket}");
+            await using (await ctx.Entities.LockEntitiesAsync(hotId))
+            {
+                await ctx.Entities.CallEntityAsync<int>(hotId, "Add", 1);
+                await ctx.CreateTimer(TimeSpan.FromMilliseconds(250), CancellationToken.None);
+                return await ctx.Entities.CallEntityAsync<int>(hotId, "Add", 1);
+            }
+        });
+
+        // 12. Entity delete & clean: populates state, deletes state, and exercises CleanEntityStorageAsync under load.
+        tasks.AddOrchestratorFunc<string, string>("EntityDeleteAndClean", async (ctx, key) =>
+        {
+            EntityInstanceId ephId = new("StressEphemeral", key);
+            await ctx.Entities.CallEntityAsync(ephId, "Set", $"v-{key}");
+            await ctx.Entities.CallEntityAsync(ephId, "Delete");
+            return "deleted";
+        });
     }
 
     /// <summary>
@@ -167,14 +224,19 @@ internal sealed class StressWorkloads : IDisposable
 
         string scenario = bucket switch
         {
-            < 25 => "SequentialChain",
-            < 45 => "FanOutFanIn",
-            < 60 => "SubOrchestrationTree",
-            < 70 => "DurableTimerEviction",
-            < 80 => "ExternalEventWorkflow",
-            < 88 => "ContinueAsNewLoop",
-            < 94 => (iter % 2 == 0) ? "IntentionalFailure" : "TerminatedWorkflow",
-            _ => "DeterministicIdReuse",
+            < 16 => "SequentialChain",
+            < 30 => "FanOutFanIn",
+            < 40 => "SubOrchestrationTree",
+            < 48 => "DurableTimerEviction",
+            < 56 => "ExternalEventWorkflow",
+            < 64 => "ContinueAsNewLoop",
+            < 70 => (iter % 2 == 0) ? "IntentionalFailure" : "TerminatedWorkflow",
+            < 76 => "DeterministicIdReuse",
+            < 84 => "EntityAccountTransfer",
+            < 90 => "EntityCounterSignalAndCall",
+            < 94 => "EntityScheduledSignal",
+            < 97 => "EntityContentionBacklog",
+            _ => "EntityDeleteAndClean",
         };
 
         this.metrics.RecordStart(scenario);
@@ -215,10 +277,29 @@ internal sealed class StressWorkloads : IDisposable
                 case "DeterministicIdReuse":
                     await this.RunDeterministicIdReuseAsync(iter, ct).ConfigureAwait(false);
                     break;
+                case "EntityAccountTransfer":
+                    await this.RunEntityAccountTransferAsync(iter, ct).ConfigureAwait(false);
+                    break;
+                case "EntityCounterSignalAndCall":
+                    await this.RunEntityCounterSignalAndCallAsync(iter, ct).ConfigureAwait(false);
+                    break;
+                case "EntityScheduledSignal":
+                    await this.RunEntityScheduledSignalAsync(iter, ct).ConfigureAwait(false);
+                    break;
+                case "EntityContentionBacklog":
+                    await this.RunEntityContentionBacklogAsync(iter, ct).ConfigureAwait(false);
+                    break;
+                case "EntityDeleteAndClean":
+                    await this.RunEntityDeleteAndCleanAsync(iter, ct).ConfigureAwait(false);
+                    break;
             }
 
             sw.Stop();
-            bool includeInPhaseLatency = scenario is not ("DurableTimerEviction" or "DeterministicIdReuse");
+            bool includeInPhaseLatency = scenario is not (
+                "DurableTimerEviction"
+                or "DeterministicIdReuse"
+                or "EntityScheduledSignal"
+                or "EntityContentionBacklog");
             this.metrics.RecordSuccess(scenario, sw.Elapsed.TotalMilliseconds, isActivePurgePhase(), includeInPhaseLatency);
         }
         catch (Exception ex)
@@ -541,9 +622,207 @@ internal sealed class StressWorkloads : IDisposable
         }
     }
 
+    async Task RunEntityAccountTransferAsync(long iter, CancellationToken ct)
+    {
+        DurableTaskClient client = this.pool.GetNextWorkerClient();
+        int from = (int)(iter % EntityAccountCount);
+        int to = (int)((iter + 1 + (iter % 3)) % EntityAccountCount);
+        if (from == to)
+        {
+            to = (from + 1) % EntityAccountCount;
+        }
+
+        int amount = 1 + (int)(iter % 10);
+        string id = await this.ScheduleResilientAsync(
+            client,
+            "EntityAccountTransfer",
+            new EntityTransferInput(from, to, amount),
+            options: null,
+            ct).ConfigureAwait(false);
+
+        OrchestrationMetadata result = await this.WaitForCompletionResilientAsync(client, id, ct).ConfigureAwait(false);
+        AssertStatus(result, OrchestrationRuntimeStatus.Completed, id);
+    }
+
+    async Task RunEntityCounterSignalAndCallAsync(long iter, CancellationToken ct)
+    {
+        DurableTaskClient client = this.pool.GetNextWorkerClient();
+        string key = $"c-{iter % 16}";
+        EntityInstanceId entityId = new("StressCounter", key);
+
+        try
+        {
+            await client.Entities.SignalEntityAsync(entityId, "Add", 1, cancellation: ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsWorkerRestartException(ex, ct))
+        {
+            await this.pool.ColdClient.Entities.SignalEntityAsync(entityId, "Add", 1, cancellation: ct).ConfigureAwait(false);
+        }
+
+        string id = await this.ScheduleResilientAsync(
+            client,
+            "EntityCounterSignalAndCall",
+            new EntitySignalCallInput(key),
+            options: null,
+            ct).ConfigureAwait(false);
+
+        OrchestrationMetadata result = await this.WaitForCompletionResilientAsync(client, id, ct).ConfigureAwait(false);
+        AssertStatus(result, OrchestrationRuntimeStatus.Completed, id);
+    }
+
+    async Task RunEntityScheduledSignalAsync(long iter, CancellationToken ct)
+    {
+        EntityInstanceId schedId = new("StressScheduled", $"s-{iter}");
+        DateTimeOffset dueAt = DateTimeOffset.UtcNow.AddMilliseconds(1500);
+        int expectedValue = (int)(iter % 1000) + 1;
+
+        await this.SignalEntityResilientAsync(
+            this.pool.GetNextWorkerClient(),
+            schedId,
+            "Add",
+            expectedValue,
+            new SignalEntityOptions { SignalTime = dueAt },
+            ct).ConfigureAwait(false);
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            EntityMetadata<int>? meta = await this.pool.ColdClient.Entities
+                .GetEntityAsync<int>(schedId, includeState: true, ct)
+                .ConfigureAwait(false);
+            if (meta is { IncludesState: true } && meta.State == expectedValue)
+            {
+                return;
+            }
+
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        }
+    }
+
+    async Task RunEntityContentionBacklogAsync(long iter, CancellationToken ct)
+    {
+        int bucket = (int)(iter % EntityHotLogCount);
+        EntityInstanceId hotId = new("StressHotLog", $"hot-{bucket}");
+        DurableTaskClient client = this.pool.GetNextWorkerClient();
+
+        string id = await this.ScheduleResilientAsync(
+            client,
+            "EntityContentionBacklog",
+            bucket,
+            options: null,
+            ct).ConfigureAwait(false);
+
+        // Send 3 concurrent non-owner signals while the lock holder sleeps 250ms so they spill into backlog/.
+        for (int s = 0; s < 3; s++)
+        {
+            await this.SignalEntityResilientAsync(client, hotId, "Add", 1, options: null, ct).ConfigureAwait(false);
+        }
+
+        OrchestrationMetadata result = await this.WaitForCompletionResilientAsync(client, id, ct).ConfigureAwait(false);
+        AssertStatus(result, OrchestrationRuntimeStatus.Completed, id);
+        // 2 owner calls + 3 non-owner signals = +5 total per completed run.
+        Interlocked.Add(ref this.expectedHotLogTotals[bucket], 5);
+    }
+
+    async Task RunEntityDeleteAndCleanAsync(long iter, CancellationToken ct)
+    {
+        DurableTaskClient client = this.pool.GetNextWorkerClient();
+        string key = $"eph-{iter}";
+        string id = await this.ScheduleResilientAsync(
+            client,
+            "EntityDeleteAndClean",
+            key,
+            options: null,
+            ct).ConfigureAwait(false);
+
+        OrchestrationMetadata result = await this.WaitForCompletionResilientAsync(client, id, ct).ConfigureAwait(false);
+        AssertStatus(result, OrchestrationRuntimeStatus.Completed, id);
+
+        EntityInstanceId ephId = new("StressEphemeral", key);
+        EntityMetadata? afterDelete = await this.pool.ColdClient.Entities
+            .GetEntityAsync(ephId, includeState: false, ct)
+            .ConfigureAwait(false);
+        if (afterDelete is not null)
+        {
+            throw new InvalidOperationException($"Deleted entity '{ephId}' was still visible from GetEntityAsync.");
+        }
+
+        if (Interlocked.Increment(ref this.entityCleanCounter) % 5 == 0)
+        {
+            await this.pool.ColdClient.Entities
+                .CleanEntityStorageAsync(CleanEntityStorageRequest.Default, continueUntilComplete: true, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    async Task SignalEntityResilientAsync(
+        DurableTaskClient primaryClient,
+        EntityInstanceId entityId,
+        string operationName,
+        object? input,
+        SignalEntityOptions? options,
+        CancellationToken ct)
+    {
+        try
+        {
+            await primaryClient.Entities.SignalEntityAsync(entityId, operationName, input, options, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsWorkerRestartException(ex, ct))
+        {
+            await this.pool.ColdClient.Entities.SignalEntityAsync(entityId, operationName, input, options, ct).ConfigureAwait(false);
+        }
+    }
+
     sealed record TimerEvictionInput(string Seed, int DelayMs);
 
     sealed record ContinueAsNewState(int Generation, int TargetGenerations, string Trace);
 
     sealed record ReuseInput(string Token, int DelayMs);
+
+    sealed record EntityTransferInput(int FromIndex, int ToIndex, int Amount);
+
+    sealed record EntitySignalCallInput(string Key);
+
+    sealed class StressAccountEntity : TaskEntity<int>
+    {
+        public int Add(int delta)
+        {
+            this.State += delta;
+            return this.State;
+        }
+    }
+
+    sealed class StressCounterEntity : TaskEntity<int>
+    {
+        public int Add(int delta)
+        {
+            this.State += delta;
+            return this.State;
+        }
+    }
+
+    sealed class StressScheduledEntity : TaskEntity<int>
+    {
+        public int Add(int delta)
+        {
+            this.State += delta;
+            return this.State;
+        }
+    }
+
+    sealed class StressHotLogEntity : TaskEntity<int>
+    {
+        public int Add(int delta)
+        {
+            this.State += delta;
+            return this.State;
+        }
+    }
+
+    sealed class StressEphemeralEntity : TaskEntity<string>
+    {
+        protected override string InitializeState(TaskEntityOperation entityOperation) => string.Empty;
+
+        public void Set(string value) => this.State = value;
+    }
 }

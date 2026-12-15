@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 345" width="720" height="345" role="img" aria-label="Durable Entities CPU time and estimated Azure Storage cost comparison between Azure Blob Storage v2 and DTFx Azure Storage">
+  <title>Durable Entities — CPU Time and Estimated GPv2 Cost (Median of 5 Interleaved Runs)</title>
+  <defs>
+    <style>
+      .canvas { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.5; }
+      .title { font: 700 13.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .subtitle { font: 600 11.5px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .group { font: 600 11.5px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .val-muted { font: 400 11px "Segoe UI", Arial, sans-serif; fill: #57606a; }
+      .legend { font: 600 11px "Segoe UI", Arial, sans-serif; fill: #24292f; }
+      .bar-v2 { fill: #0969da; }
+      .bar-dtfx { fill: #bc4c00; }
+      .divider { stroke: #e5e9ee; stroke-width: 1.5; }
+      .axis { stroke: #d0d7de; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="718" height="343" rx="12" class="canvas" />
+
+  <!-- Legend -->
+  <rect x="28" y="18" width="12" height="12" rx="2" class="bar-v2" />
+  <text x="46" y="28" class="legend">AzureBlobStorage (v2)</text>
+  <rect x="200" y="18" width="12" height="12" rx="2" class="bar-dtfx" />
+  <text x="218" y="28" class="legend">DTFx AzureStorage (v2.9.1)</text>
+  <text x="692" y="28" text-anchor="end" class="val-muted">4-core / 2 GiB · GPv2 Hot LRS</text>
+
+  <line x1="360" y1="46" x2="360" y2="325" class="divider" />
+
+  <!-- Left panel: CPU ms/op (scale: 196px / 60ms = 3.27 px per ms) -->
+  <text x="28" y="64" class="title">CPU Time (ms / op)</text>
+  <text x="28" y="80" class="subtitle">Lower is better</text>
+  <line x1="28" y1="92" x2="28" y2="316" class="axis" />
+
+  <text x="28" y="110" class="group">Entity Signals (per signal)</text>
+  <rect x="28" y="118" width="11" height="20" rx="4" class="bar-v2" />
+  <text x="45" y="132" class="val">3.4 ms (1.7× less)</text>
+  <rect x="28" y="142" width="19" height="20" rx="4" class="bar-dtfx" />
+  <text x="53" y="156" class="val-muted">5.7 ms</text>
+
+  <text x="28" y="186" class="group">Entity Calls (2 two-way calls)</text>
+  <rect x="28" y="194" width="50" height="20" rx="4" class="bar-v2" />
+  <text x="84" y="208" class="val">15.2 ms (1.9× less)</text>
+  <rect x="28" y="218" width="94" height="20" rx="4" class="bar-dtfx" />
+  <text x="128" y="232" class="val-muted">28.8 ms</text>
+
+  <text x="28" y="262" class="group">Entity Locked Transfers (2-entity lock)</text>
+  <rect x="28" y="270" width="89" height="20" rx="4" class="bar-v2" />
+  <text x="123" y="284" class="val">27.2 ms (2.2× less)</text>
+  <rect x="28" y="294" width="193" height="20" rx="4" class="bar-dtfx" />
+  <text x="227" y="308" class="val-muted">59.0 ms</text>
+
+  <!-- Right panel: Cost USD / 10k ops (scale: 185px / $0.95 = 194.7 px per $1) -->
+  <text x="384" y="64" class="title">Est. Storage Cost (USD / 10k ops)</text>
+  <text x="384" y="80" class="subtitle">Lower is better</text>
+  <line x1="384" y1="92" x2="384" y2="316" class="axis" />
+
+  <text x="384" y="110" class="group">Entity Signals (1,000 → 16 entities)</text>
+  <rect x="384" y="118" width="12" height="20" rx="4" class="bar-v2" />
+  <text x="402" y="132" class="val">$0.061 (3.3 HTTP/sig)</text>
+  <rect x="384" y="142" width="5" height="20" rx="3" class="bar-dtfx" />
+  <text x="395" y="156" class="val-muted">$0.022 (7.0 HTTP/sig)</text>
+
+  <text x="384" y="186" class="group">Entity Calls (2 two-way calls)</text>
+  <rect x="384" y="194" width="89" height="20" rx="4" class="bar-v2" />
+  <text x="479" y="208" class="val">$0.459 (13.0 HTTP/orch)</text>
+  <rect x="384" y="218" width="13" height="20" rx="4" class="bar-dtfx" />
+  <text x="403" y="232" class="val-muted">$0.069 (34.9 HTTP/orch)</text>
+
+  <text x="384" y="262" class="group">Entity Locked Transfers (2-entity lock)</text>
+  <rect x="384" y="270" width="180" height="20" rx="4" class="bar-v2" />
+  <text x="570" y="284" class="val">$0.923 (27.8 HTTP)</text>
+  <rect x="384" y="294" width="41" height="20" rx="4" class="bar-dtfx" />
+  <text x="431" y="308" class="val-muted">$0.208 (74.3 HTTP)</text>
+</svg>

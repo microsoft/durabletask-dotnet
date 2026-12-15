@@ -235,6 +235,11 @@ public sealed record SendEntityOperationCallAction(
     string? Input = null,
     DateTimeOffset? ScheduledTime = null) : OrchestratorAction(Id)
 {
+    /// <summary>
+    /// Gets the optional critical section identifier if this call was issued while holding an entity lock.
+    /// </summary>
+    public string? CriticalSectionId { get; init; }
+
     /// <inheritdoc/>
     public override OrchestratorActionType ActionType => OrchestratorActionType.SendEntityOperationCall;
 }
@@ -254,6 +259,11 @@ public sealed record SendEntityLockRequestAction(
     int Position,
     string ParentInstanceId) : OrchestratorAction(Id)
 {
+    /// <summary>
+    /// Gets the optional calling orchestration execution ID.
+    /// </summary>
+    public string? ParentExecutionId { get; init; }
+
     /// <inheritdoc/>
     public override OrchestratorActionType ActionType => OrchestratorActionType.SendEntityLockRequest;
 }
@@ -271,6 +281,11 @@ public sealed record SendEntityUnlockAction(
     EntityInstanceId TargetEntity,
     string ParentInstanceId) : OrchestratorAction(Id)
 {
+    /// <summary>
+    /// Gets the optional calling orchestration execution ID.
+    /// </summary>
+    public string? ParentExecutionId { get; init; }
+
     /// <inheritdoc/>
     public override OrchestratorActionType ActionType => OrchestratorActionType.SendEntityUnlock;
 }

@@ -3,6 +3,7 @@
 
 using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Worker;
 using Microsoft.DurableTask.Worker.Actions;
@@ -292,6 +293,34 @@ public sealed partial class AzureBlobDurableTaskBackend
                     state,
                     newEvents).ConfigureAwait(false);
 
+                // H4: Forced termination escape hatch — if a Terminate arrived and replay produced a non-terminal
+                // or failed nondeterminism result instead of Terminated, force a Terminated outcome so users can
+                // always terminate stuck/nondeterministic orchestrations and release their locks.
+                ExecutionTerminatedEvent? forcedTerminateEv = null;
+                foreach (HistoryEvent ev in newEvents)
+                {
+                    if (ev is ExecutionTerminatedEvent te)
+                    {
+                        forcedTerminateEv = te;
+                        break;
+                    }
+                }
+
+                if (forcedTerminateEv is not null
+                    && !result.Actions.Any(static a => a is CompleteOrchestrationAction { OrchestrationStatus: OrchestrationRuntimeStatus.Terminated }))
+                {
+                    result = new OrchestrationExecutionResult(
+                        Actions:
+                        [
+                            new CompleteOrchestrationAction(
+                                Id: 0,
+                                OrchestrationStatus: OrchestrationRuntimeStatus.Terminated,
+                                Result: forcedTerminateEv.Input),
+                        ],
+                        CustomStatus: result.CustomStatus,
+                        IsCompleted: true);
+                }
+
                 DateTimeOffset commitTime = this.UtcNow();
                 List<HistoryEvent> batchEvents = new(newEvents.Count + result.Actions.Count + 1);
                 batchEvents.AddRange(newEvents);
@@ -300,6 +329,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                 CompleteOrchestrationAction? terminalAction = null;
                 List<string> newChildren = [];
                 int outboxSeq = state.History.Count;
+                string orchSenderKey = $"orch:{state.InstanceId}:{state.ExecutionId}";
 
                 foreach (OrchestratorAction action in result.Actions)
                 {
@@ -451,6 +481,148 @@ public sealed partial class AzureBlobDurableTaskBackend
                                 Recursive: terminateAction.Recurse));
                             break;
 
+                        case SendEntityOperationSignalAction signalEntity:
+                            this.EnsureSerializerSupportsEntities();
+                            BlobNaming.ValidateEntityId(signalEntity.TargetEntity);
+                            DateTimeOffset sigTs = state.AllocateMonotonicOutboxTimestamp(commitTime);
+                            long sigSeq = state.NextOutboxSequence++;
+                            EntityOperationSignaledEvent sigEvent = new(
+                                EventId: signalEntity.Id,
+                                Timestamp: sigTs,
+                                RequestId: signalEntity.RequestId,
+                                Operation: signalEntity.Operation,
+                                ScheduledTime: signalEntity.ScheduledTime,
+                                Input: signalEntity.Input,
+                                TargetInstanceId: signalEntity.TargetEntity.ToString());
+                            batchEvents.Add(sigEvent);
+                            outboxMessages.Add(new OutboxMessageRecord(
+                                MessageId: $"{state.ExecutionId}-{sigSeq:D10}-esig-{signalEntity.Id:D10}",
+                                Kind: MessageKinds.EntitySignal,
+                                TargetInstanceId: signalEntity.TargetEntity.ToString(),
+                                Event: sigEvent)
+                            {
+                                SenderKey = orchSenderKey,
+                                SenderSequence = sigSeq,
+                                SourceEpoch = state.PartitionEpoch,
+                            });
+                            break;
+
+                        case SendEntityOperationCallAction callEntity:
+                            this.EnsureSerializerSupportsEntities();
+                            BlobNaming.ValidateEntityId(callEntity.TargetEntity);
+                            DateTimeOffset callTs = state.AllocateMonotonicOutboxTimestamp(commitTime);
+                            long callSeq = state.NextOutboxSequence++;
+                            EntityOperationCalledEvent callEvent = new(
+                                EventId: callEntity.Id,
+                                Timestamp: callTs,
+                                RequestId: callEntity.RequestId,
+                                Operation: callEntity.Operation,
+                                ScheduledTime: callEntity.ScheduledTime,
+                                Input: callEntity.Input,
+                                ParentInstanceId: callEntity.ParentInstanceId,
+                                ParentExecutionId: callEntity.ParentExecutionId ?? state.ExecutionId,
+                                TargetInstanceId: callEntity.TargetEntity.ToString())
+                            {
+                                CriticalSectionId = callEntity.CriticalSectionId,
+                            };
+                            batchEvents.Add(callEvent);
+                            outboxMessages.Add(new OutboxMessageRecord(
+                                MessageId: $"{state.ExecutionId}-{callSeq:D10}-ecall-{callEntity.Id:D10}",
+                                Kind: MessageKinds.EntityCall,
+                                TargetInstanceId: callEntity.TargetEntity.ToString(),
+                                Event: callEvent)
+                            {
+                                SenderKey = orchSenderKey,
+                                SenderSequence = callSeq,
+                                SourceEpoch = state.PartitionEpoch,
+                            });
+                            break;
+
+                        case SendEntityLockRequestAction lockRequest:
+                            this.EnsureSerializerSupportsEntities();
+                            if (lockRequest.LockSet.Count > this.options.MaxLockSetSize)
+                            {
+                                TaskFailureDetails tooManyLocks = new(
+                                    ErrorType: "EntityLockSetLimitExceeded",
+                                    ErrorMessage: $"Critical section '{lockRequest.CriticalSectionId}' requested {lockRequest.LockSet.Count} locks, exceeding MaxLockSetSize ({this.options.MaxLockSetSize}).",
+                                    StackTrace: null,
+                                    InnerFailure: null,
+                                    Properties: null,
+                                    IsNonRetriable: true);
+                                terminalAction = new CompleteOrchestrationAction(
+                                    lockRequest.Id,
+                                    OrchestrationRuntimeStatus.Failed,
+                                    Result: tooManyLocks.ErrorMessage,
+                                    FailureDetails: tooManyLocks);
+                                nextStatus = OrchestrationRuntimeStatus.Failed;
+                                batchEvents.Add(new ExecutionCompletedEvent(
+                                    lockRequest.Id,
+                                    commitTime,
+                                    OrchestrationRuntimeStatus.Failed,
+                                    tooManyLocks.ErrorMessage,
+                                    tooManyLocks));
+                                break;
+                            }
+
+                            string[] lockSetStrings = new string[lockRequest.LockSet.Count];
+                            for (int li = 0; li < lockRequest.LockSet.Count; li++)
+                            {
+                                BlobNaming.ValidateEntityId(lockRequest.LockSet[li]);
+                                lockSetStrings[li] = lockRequest.LockSet[li].ToString();
+                            }
+
+                            DateTimeOffset lockTs = state.AllocateMonotonicOutboxTimestamp(commitTime);
+                            long lockSeq = state.NextOutboxSequence++;
+                            EntityLockRequestedEvent lockEvent = new(
+                                EventId: lockRequest.Id,
+                                Timestamp: lockTs,
+                                CriticalSectionId: lockRequest.CriticalSectionId,
+                                LockSet: lockSetStrings,
+                                Position: lockRequest.Position,
+                                ParentInstanceId: lockRequest.ParentInstanceId)
+                            {
+                                ParentExecutionId = lockRequest.ParentExecutionId ?? state.ExecutionId,
+                            };
+                            batchEvents.Add(lockEvent);
+                            outboxMessages.Add(new OutboxMessageRecord(
+                                MessageId: $"{state.ExecutionId}-{lockSeq:D10}-elock-{lockRequest.Id:D10}",
+                                Kind: MessageKinds.EntityLockRequest,
+                                TargetInstanceId: lockSetStrings[lockRequest.Position],
+                                Event: lockEvent)
+                            {
+                                SenderKey = orchSenderKey,
+                                SenderSequence = lockSeq,
+                                SourceEpoch = state.PartitionEpoch,
+                            });
+                            break;
+
+                        case SendEntityUnlockAction unlockAction:
+                            this.EnsureSerializerSupportsEntities();
+                            BlobNaming.ValidateEntityId(unlockAction.TargetEntity);
+                            DateTimeOffset unlockTs = state.AllocateMonotonicOutboxTimestamp(commitTime);
+                            long unlockSeq = state.NextOutboxSequence++;
+                            EntityUnlockSentEvent unlockEvent = new(
+                                EventId: unlockAction.Id,
+                                Timestamp: unlockTs,
+                                CriticalSectionId: unlockAction.CriticalSectionId,
+                                ParentInstanceId: unlockAction.ParentInstanceId,
+                                TargetInstanceId: unlockAction.TargetEntity.ToString())
+                            {
+                                ParentExecutionId = unlockAction.ParentExecutionId ?? state.ExecutionId,
+                            };
+                            batchEvents.Add(unlockEvent);
+                            outboxMessages.Add(new OutboxMessageRecord(
+                                MessageId: $"{state.ExecutionId}-{unlockSeq:D10}-eunlock-{unlockAction.Id:D10}",
+                                Kind: MessageKinds.EntityUnlock,
+                                TargetInstanceId: unlockAction.TargetEntity.ToString(),
+                                Event: unlockEvent)
+                            {
+                                SenderKey = orchSenderKey,
+                                SenderSequence = unlockSeq,
+                                SourceEpoch = state.PartitionEpoch,
+                            });
+                            break;
+
                         case CompleteOrchestrationAction complete:
 #pragma warning disable CS0618 // ContinuedAsNew is the runtime wire status for ContinueAsNew.
                             if (complete.OrchestrationStatus == OrchestrationRuntimeStatus.ContinuedAsNew)
@@ -472,7 +644,24 @@ public sealed partial class AzureBlobDurableTaskBackend
                             }
 
                             break;
+
+                        default:
+                            throw new NotSupportedException($"Unsupported orchestrator action type '{action.GetType().Name}'.");
                     }
+                }
+
+                // H4: Backend-owned committed lock ledger reconciliation — ensure ANY terminal or ContinueAsNew
+                // exit (including OrchestratorTaskNotFound, NonDeterministicOrchestrationException with altered lock set,
+                // or forced termination) emits unlocks for EVERY committed unreleased lock!
+                if (terminalAction is not null || continueAsNewAction is not null)
+                {
+                    AppendMissingUnlockOutboxMessages(
+                        state,
+                        state.History,
+                        state.History.Count,
+                        batchEvents,
+                        outboxMessages,
+                        commitTime);
                 }
 
                 // If terminal child orchestration, commit its parent completion notification atomically in the outbox.
@@ -493,11 +682,9 @@ public sealed partial class AzureBlobDurableTaskBackend
                 batchEvents.Add(new OrchestratorCompletedEvent(-1, commitTime));
 
                 // Update authoritative in-memory state immediately so subsequent turns can overlap with persistence.
+                // R3: Do NOT mark ProcessedMessageIds as committed before AppendBytesAsync succeeds; in-flight duplicates
+                // join InFlightMessageWaiters and await durability instead of returning early!
                 state.History.AddRange(batchEvents);
-                foreach (string msgId in newProcessedMsgIds)
-                {
-                    state.RecordProcessedMessageId(msgId);
-                }
 
                 foreach (string childId in newChildren)
                 {
@@ -589,8 +776,11 @@ public sealed partial class AzureBlobDurableTaskBackend
                     pendingBlocks = state.PendingEstimatedBlocks;
                 }
 
-                int usableBlockLimit = Math.Max(2, this.options.MaxAppendBlobBlocks - ReservedTerminalBlocks);
-                long usableByteLimit = Math.Max(16 * 1024L, this.options.MaxHistoryBlobSizeBytes - ReservedTerminalHistoryBytes);
+                int openLockReserveCount = CountUnreleasedLocks(state.History, state.History.Count);
+                long dynamicReserveBytes = ReservedTerminalHistoryBytes + (openLockReserveCount * 1024L);
+                int dynamicReserveBlocks = ReservedTerminalBlocks + (int)((dynamicReserveBytes + this.options.MaxAppendBlockSizeBytes - 1) / this.options.MaxAppendBlockSizeBytes);
+                int usableBlockLimit = Math.Max(2, this.options.MaxAppendBlobBlocks - dynamicReserveBlocks);
+                long usableByteLimit = Math.Max(16 * 1024L, this.options.MaxHistoryBlobSizeBytes - dynamicReserveBytes);
                 bool blockLimitExceeded = committedBlocksSnapshot + pendingBlocks + estimatedBlocks > usableBlockLimit;
                 bool sizeLimitExceeded = committedBytesSnapshot + pendingBytes + encodedBytes.Length > usableByteLimit;
 
@@ -1103,6 +1293,17 @@ public sealed partial class AzureBlobDurableTaskBackend
             IsNonRetriable: true);
 
         List<OutboxMessageRecord> failureOutbox = [];
+
+        // H4: Scan ONLY committed history (History[..CommittedHistoryCount]) to release all held locks!
+        List<HistoryEvent> unlockEvents = [];
+        AppendMissingUnlockOutboxMessages(
+            state,
+            state.History,
+            Math.Min(state.CommittedHistoryCount, state.History.Count),
+            unlockEvents,
+            failureOutbox,
+            commitTime);
+
         if (state.ParentInstance is { OrchestrationInstance: { } limitParentInst } limitParent)
         {
             failureOutbox.Add(CreateSubOrchestrationCompletionOutbox(
@@ -1116,7 +1317,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                 failure: limitFailure));
         }
 
-        List<HistoryEvent> events = new(includeMinimalStartEvent ? 4 : 3)
+        List<HistoryEvent> events = new((includeMinimalStartEvent ? 4 : 3) + unlockEvents.Count)
         {
             new OrchestratorStartedEvent(-1, commitTime),
         };
@@ -1134,6 +1335,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                 Tags: state.Tags.Count > 0 ? state.Tags : null));
         }
 
+        events.AddRange(unlockEvents);
         events.Add(new ExecutionCompletedEvent(-1, commitTime, OrchestrationRuntimeStatus.Failed, errorMessage, limitFailure));
         events.Add(new OrchestratorCompletedEvent(-1, commitTime));
 
@@ -1399,8 +1601,11 @@ public sealed partial class AzureBlobDurableTaskBackend
 
         // Belt-and-suspenders check in case coalesced batches cross the Append Blob block or history byte safety margin.
         int chunksNeeded = Math.Max(1, (encodedPayload.Length + this.options.MaxAppendBlockSizeBytes - 1) / this.options.MaxAppendBlockSizeBytes);
-        int usableBlockLimit = Math.Max(2, this.options.MaxAppendBlobBlocks - ReservedTerminalBlocks);
-        long usableByteLimit = Math.Max(16 * 1024L, this.options.MaxHistoryBlobSizeBytes - ReservedTerminalHistoryBytes);
+        int openCommittedLocks = CountUnreleasedLocks(state.History, Math.Min(state.CommittedHistoryCount, state.History.Count));
+        long dynamicReserveBytes = ReservedTerminalHistoryBytes + (openCommittedLocks * 1024L);
+        int dynamicReserveBlocks = ReservedTerminalBlocks + (int)((dynamicReserveBytes + this.options.MaxAppendBlockSizeBytes - 1) / this.options.MaxAppendBlockSizeBytes);
+        int usableBlockLimit = Math.Max(2, this.options.MaxAppendBlobBlocks - dynamicReserveBlocks);
+        long usableByteLimit = Math.Max(16 * 1024L, this.options.MaxHistoryBlobSizeBytes - dynamicReserveBytes);
 
         bool blockLimitExceeded = state.CommittedBlockCount + chunksNeeded > usableBlockLimit;
         bool sizeLimitExceeded = state.AppendOffset + encodedPayload.Length > usableByteLimit;
@@ -1459,7 +1664,8 @@ public sealed partial class AzureBlobDurableTaskBackend
             this.options.MaxAppendBlockSizeBytes,
             cancellationToken).ConfigureAwait(false);
 
-        // U08, U16 & V11: Atomically advance committed offset/blocks/history count AND align History on failure replacement.
+        // U08, U16, V11 & R3: Atomically advance committed offset/blocks/history count AND promote processed message IDs
+        // from InFlightMessageWaiters to durable ProcessedMessageIds ONLY AFTER AppendBytesAsync succeeds!
         lock (state.SyncRoot)
         {
             state.ETag = appendResult.ETag;
@@ -1480,6 +1686,26 @@ public sealed partial class AzureBlobDurableTaskBackend
             else
             {
                 state.CommittedHistoryCount += batchEventCount;
+            }
+
+            foreach (PendingFlushRecord rec in records)
+            {
+                if (rec.Batch.ProcessedMessageIds is { Count: > 0 } committedIds)
+                {
+                    foreach (string msgId in committedIds)
+                    {
+                        state.InFlightMessageWaiters.Remove(msgId);
+                        if (replacementFailureBatch is null)
+                        {
+                            state.RecordProcessedMessageId(msgId);
+                        }
+                    }
+                }
+            }
+
+            if (state.PendingOutboxAcks.IsEmpty)
+            {
+                state.OutboxAckPendingSinceUtc = null;
             }
         }
 
@@ -1645,6 +1871,11 @@ public sealed partial class AzureBlobDurableTaskBackend
                         if (state.UndeliveredOutbox.IsEmpty)
                         {
                             state.IsOutboxLoopScheduled = false;
+                            if (state.OutboxAckPendingSinceUtc is null)
+                            {
+                                this.instancesWithPendingOutboxRetry.TryRemove(state.InstanceId, out _);
+                            }
+
                             return;
                         }
                     }
@@ -1652,53 +1883,37 @@ public sealed partial class AzureBlobDurableTaskBackend
                     continue;
                 }
 
-                Array.Sort(ordered, static (a, b) => CompareOutboxMessages(a.Value, b.Value));
-                bool stoppedOnFailure = false;
-
+                // Group by target instance ID so distinct targets deliver in parallel behind outboxDeliveryConcurrency
+                // while preserving strict FIFO order per target (U11 + Opus P4)!
+                Dictionary<string, List<OutboxMessageRecord>> byTarget = new(StringComparer.Ordinal);
                 foreach (KeyValuePair<string, OutboxMessageRecord> pair in ordered)
                 {
-                    bool delivered = false;
-                    for (int attempt = 0; attempt < 3 && !stoppingToken.IsCancellationRequested && !state.IsFenced; attempt++)
+                    if (!byTarget.TryGetValue(pair.Value.TargetInstanceId, out List<OutboxMessageRecord>? list))
                     {
-                        try
-                        {
-                            await this.DeliverOutboxMessageAsync(pair.Value, stoppingToken).ConfigureAwait(false);
-                            if (state.UndeliveredOutbox.TryRemove(pair.Key, out _))
-                            {
-                                state.PendingOutboxAcks.Enqueue(pair.Key);
-                            }
-
-                            delivered = true;
-                            break;
-                        }
-                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                        {
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            this.logger.LogWarning(
-                                ex,
-                                "Transient error delivering outbox message '{MessageId}' (attempt {Attempt}/3); will retry.",
-                                pair.Key,
-                                attempt + 1);
-                            if (attempt < 2)
-                            {
-                                await Task.Delay(TimeSpan.FromMilliseconds(50 * (attempt + 1)), stoppingToken).ConfigureAwait(false);
-                            }
-                        }
+                        list = [];
+                        byTarget[pair.Value.TargetInstanceId] = list;
                     }
 
-                    if (!delivered)
-                    {
-                        // U11: Do NOT skip ahead past an undelivered earlier message; leave remaining messages for the retry loop.
-                        stoppedOnFailure = true;
-                        break;
-                    }
+                    list.Add(pair.Value);
                 }
 
-                if (stoppedOnFailure)
+                int stoppedOnFailure = 0;
+                List<Task> targetTasks = new(byTarget.Count);
+                foreach (List<OutboxMessageRecord> targetMsgs in byTarget.Values)
                 {
+                    targetMsgs.Sort(CompareOutboxMessages);
+                    targetTasks.Add(this.DeliverOrchestrationOutboxForTargetAsync(
+                        state,
+                        targetMsgs,
+                        () => Interlocked.Exchange(ref stoppedOnFailure, 1),
+                        stoppingToken));
+                }
+
+                await Task.WhenAll(targetTasks).ConfigureAwait(false);
+
+                if (Volatile.Read(ref stoppedOnFailure) != 0)
+                {
+                    this.instancesWithPendingOutboxRetry[state.InstanceId] = 0;
                     lock (state.SyncRoot)
                     {
                         state.IsOutboxLoopScheduled = false;
@@ -1717,19 +1932,140 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
     }
 
+    async Task DeliverOrchestrationOutboxForTargetAsync(
+        ActiveInstanceState state,
+        List<OutboxMessageRecord> targetMsgs,
+        Action markFailure,
+        CancellationToken stoppingToken)
+    {
+        foreach (OutboxMessageRecord msg in targetMsgs)
+        {
+            bool delivered = false;
+            for (int attempt = 0; attempt < 3 && !stoppingToken.IsCancellationRequested && !state.IsFenced; attempt++)
+            {
+                await this.outboxDeliveryConcurrency.WaitAsync(stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    await this.DeliverOutboxMessageAsync(msg, stoppingToken, allowLocalFastPath: true).ConfigureAwait(false);
+                    if (state.UndeliveredOutbox.TryRemove(msg.MessageId, out _))
+                    {
+                        state.PendingOutboxAcks.Enqueue(msg.MessageId);
+                        if (MessageKinds.IsEntityTargetKind(msg.Kind))
+                        {
+                            lock (state.SyncRoot)
+                            {
+                                state.OutboxAckPendingSinceUtc ??= this.UtcNow();
+                            }
+
+                            this.instancesWithPendingOutboxRetry[state.InstanceId] = 0;
+                        }
+                    }
+
+                    delivered = true;
+                    break;
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    this.logger.LogWarning(
+                        ex,
+                        "Transient error delivering outbox message '{MessageId}' (attempt {Attempt}/3); will retry.",
+                        msg.MessageId,
+                        attempt + 1);
+                }
+                finally
+                {
+                    this.outboxDeliveryConcurrency.Release();
+                }
+
+                if (attempt < 2)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(50 * (attempt + 1)), stoppingToken).ConfigureAwait(false);
+                }
+            }
+
+            if (!delivered)
+            {
+                // U11: Do NOT skip ahead past an undelivered earlier message to this target.
+                markFailure();
+                return;
+            }
+        }
+    }
+
     async Task FlushUndeliveredOutboxAsync(ActiveInstanceState state, CancellationToken cancellationToken)
     {
         // W05: Sort by frozen timestamp first, then deterministic MessageId so cross-generation uploads stay chronological.
+        // Always use allowLocalFastPath: false here because caller holds FlushGate (prevents self/reciprocal deadlocks).
         KeyValuePair<string, OutboxMessageRecord>[] ordered = state.UndeliveredOutbox.ToArray();
         Array.Sort(ordered, static (a, b) => CompareOutboxMessages(a.Value, b.Value));
 
         foreach (KeyValuePair<string, OutboxMessageRecord> pair in ordered)
         {
-            await this.DeliverOutboxMessageAsync(pair.Value, cancellationToken).ConfigureAwait(false);
+            await this.DeliverOutboxMessageAsync(pair.Value, cancellationToken, allowLocalFastPath: false).ConfigureAwait(false);
             if (state.UndeliveredOutbox.TryRemove(pair.Key, out _))
             {
                 state.PendingOutboxAcks.Enqueue(pair.Key);
             }
+        }
+    }
+
+    async Task FlushIdleOrchestrationOutboxAcksAsync(ActiveInstanceState state, CancellationToken cancellationToken)
+    {
+        if (state.IsFenced || IsTerminal(state.Status) || state.PendingOutboxAcks.IsEmpty)
+        {
+            return;
+        }
+
+        if (!await state.TurnGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        try
+        {
+            if (state.IsFenced || IsTerminal(state.Status) || state.PendingOutboxAcks.IsEmpty)
+            {
+                return;
+            }
+
+            List<string>? acks = state.DrainPendingOutboxAcks();
+            if (acks is null || acks.Count == 0)
+            {
+                lock (state.SyncRoot)
+                {
+                    state.OutboxAckPendingSinceUtc = null;
+                }
+
+                return;
+            }
+
+            DateTimeOffset now = this.UtcNow();
+            HistoryLogBatch ackBatch = new([], IsUnprocessedInput: true)
+            {
+                AcknowledgedOutboxMessageIds = acks,
+            };
+            ReadOnlyMemory<byte> encoded = this.serializer.Serialize(ackBatch);
+            int blocks = Math.Max(1, (encoded.Length + this.options.MaxAppendBlockSizeBytes - 1) / this.options.MaxAppendBlockSizeBytes);
+
+            PendingFlushRecord flushRecord = new(
+                Batch: ackBatch,
+                SerializedBytes: encoded,
+                EstimatedBlocks: blocks,
+                Waiters: [],
+                OutboxMessages: [],
+                StatusAfterTurn: state.Status,
+                RequireMetadataSync: false,
+                IsTerminal: false,
+                CommitTime: now);
+            this.EnqueuePendingFlush(state, flushRecord);
+        }
+        finally
+        {
+            state.TurnGate.Release();
         }
     }
 
@@ -1817,15 +2153,17 @@ public sealed partial class AzureBlobDurableTaskBackend
     {
         foreach (OutboxMessageRecord msg in messages)
         {
-            await this.DeliverOutboxMessageAsync(msg, cancellationToken).ConfigureAwait(false);
+            await this.DeliverOutboxMessageAsync(msg, cancellationToken, allowLocalFastPath: false).ConfigureAwait(false);
         }
     }
 
-    async Task DeliverOutboxMessageAsync(OutboxMessageRecord msg, CancellationToken cancellationToken)
+    async Task DeliverOutboxMessageAsync(
+        OutboxMessageRecord msg,
+        CancellationToken cancellationToken,
+        bool allowLocalFastPath = false)
     {
         int targetPartition = BlobNaming.GetPartitionId(msg.TargetInstanceId, this.options.PartitionCount);
         DateTimeOffset frozenTimestamp = msg.Event?.Timestamp ?? msg.StartEvent?.Timestamp ?? this.UtcNow();
-        string inboxBlobName = BlobNaming.DeterministicInboxBlobName(targetPartition, frozenTimestamp, msg.MessageId);
 
         InboxMessagePayload payload = new(
             MessageId: msg.MessageId,
@@ -1834,7 +2172,91 @@ public sealed partial class AzureBlobDurableTaskBackend
             TargetExecutionId: msg.TargetExecutionId,
             Event: msg.Event,
             StartEvent: msg.StartEvent,
-            Recursive: msg.Recursive);
+            Recursive: msg.Recursive,
+            DedupeStatuses: msg.DedupeStatuses,
+            SenderKey: msg.SenderKey,
+            SenderSequence: msg.SenderSequence,
+            LockSet: msg.LockSet);
+
+        // Future-scheduled entity signals go to timers/pNNN/ (0 entity blob writes at schedule time, 0 inbox pollution).
+        if (string.Equals(msg.Kind, MessageKinds.EntitySignal, StringComparison.Ordinal)
+            && msg.Event is EntityOperationSignaledEvent { ScheduledTime: { } dueUtc }
+            && dueUtc > this.UtcNow())
+        {
+            string timerBlobName = BlobNaming.EntityTimerBlobName(targetPartition, dueUtc, msg.MessageId);
+            await this.store.UploadBlockBlobAsync(
+                timerBlobName,
+                NdjsonHistoryLogSerializer.SerializeInboxMessage(payload),
+                metadata: null,
+                ifNoneMatch: false,
+                cancellationToken,
+                contentType: "application/json").ConfigureAwait(false);
+
+            if (this.TryGetOwnedReadyPartition(targetPartition, out _))
+            {
+                this.WakeEntityTimerPoller();
+            }
+
+            return;
+        }
+
+        // Same-worker local fast-path optimization (Opus P3 ordering invariant: allowed ONLY while this worker has
+        // 0 unconsumed local inbox uploads targeting this specific instance/entity, preventing message 2 from overtaking message 1!).
+        if (allowLocalFastPath
+            && this.options.EnableLocalFastPathOutbox
+            && !string.Equals(msg.Kind, MessageKinds.StartOrchestration, StringComparison.Ordinal)
+            && this.TryGetOwnedReadyPartition(targetPartition, out OwnedPartitionState localTargetPartition)
+            && !this.HasPendingLocalInboxUploads(msg.TargetInstanceId))
+        {
+            try
+            {
+                using CancellationTokenSource fastPathTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                fastPathTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+
+                if (MessageKinds.IsEntityTargetKind(msg.Kind))
+                {
+                    EntityInstanceId targetEntityId = EntityInstanceId.FromString(msg.TargetInstanceId);
+                    await this.DeliverEntityBatchToOwnedPartitionAsync(
+                        localTargetPartition,
+                        targetEntityId,
+                        [payload],
+                        fastPathTimeout.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                if (msg.Event is { } orchEv)
+                {
+                    bool requireMetadataSync = msg.Kind is MessageKinds.Terminate or MessageKinds.Suspend or MessageKinds.Resume;
+                    bool delivered = await this.DeliverMessageToOwnedPartitionInstanceAsync(
+                        localTargetPartition,
+                        msg.TargetInstanceId,
+                        msg.TargetExecutionId,
+                        orchEv,
+                        msg.MessageId,
+                        requireMetadataSync,
+                        msg.Recursive,
+                        fastPathTimeout.Token,
+                        lockSetForStrayGrantBounce: msg.LockSet).ConfigureAwait(false);
+                    if (delivered)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogDebug(
+                    ex,
+                    "Local fast-path delivery for outbox message '{MessageId}' fell back to inbox/.",
+                    msg.MessageId);
+            }
+        }
+
+        string inboxBlobName = BlobNaming.DeterministicInboxBlobName(targetPartition, frozenTimestamp, msg.MessageId);
 
         await this.store.UploadBlockBlobAsync(
             inboxBlobName,
@@ -1842,6 +2264,7 @@ public sealed partial class AzureBlobDurableTaskBackend
             metadata: null,
             ifNoneMatch: false,
             cancellationToken).ConfigureAwait(false);
+        this.TrackLocalUploadedInboxBlob(msg.TargetInstanceId, inboxBlobName);
 
         if (this.TryGetOwnedReadyPartition(targetPartition, out _))
         {
@@ -2186,6 +2609,184 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
 
         return false;
+    }
+
+    static bool HasEntityCallResponse(ActiveInstanceState state, string requestId)
+    {
+        foreach (HistoryEvent ev in state.History)
+        {
+            if ((ev is EntityOperationCompletedEvent c && string.Equals(c.RequestId, requestId, StringComparison.Ordinal))
+                || (ev is EntityOperationFailedEvent f && string.Equals(f.RequestId, requestId, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        foreach (PendingInboxItem item in state.Inbox)
+        {
+            if ((item.Event is EntityOperationCompletedEvent c && string.Equals(c.RequestId, requestId, StringComparison.Ordinal))
+                || (item.Event is EntityOperationFailedEvent f && string.Equals(f.RequestId, requestId, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    static bool HasEntityLockGranted(ActiveInstanceState state, string criticalSectionId)
+    {
+        foreach (HistoryEvent ev in state.History)
+        {
+            if (ev is EntityLockGrantedEvent g && string.Equals(g.CriticalSectionId, criticalSectionId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        foreach (PendingInboxItem item in state.Inbox)
+        {
+            if (item.Event is EntityLockGrantedEvent g && string.Equals(g.CriticalSectionId, criticalSectionId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    static List<(string CriticalSectionId, string? OwnerExecutionId, string TargetEntity)> CollectUnreleasedLocks(
+        IReadOnlyList<HistoryEvent> history,
+        int historyCount,
+        List<HistoryEvent>? additionalEvents = null)
+    {
+        Dictionary<(string CsId, string Target), string?> openLocks = new();
+        List<(string CsId, string Target)> insertionOrder = [];
+
+        void Scan(HistoryEvent ev)
+        {
+            if (ev is EntityLockRequestedEvent req)
+            {
+                foreach (string target in req.LockSet)
+                {
+                    (string, string) key = (req.CriticalSectionId, target);
+                    if (openLocks.TryAdd(key, req.ParentExecutionId))
+                    {
+                        insertionOrder.Add(key);
+                    }
+                }
+            }
+            else if (ev is EntityUnlockSentEvent unlock && !string.IsNullOrEmpty(unlock.TargetInstanceId))
+            {
+                openLocks.Remove((unlock.CriticalSectionId, unlock.TargetInstanceId));
+            }
+        }
+
+        int limit = Math.Min(historyCount, history.Count);
+        for (int i = 0; i < limit; i++)
+        {
+            Scan(history[i]);
+        }
+
+        if (additionalEvents is not null)
+        {
+            for (int i = 0; i < additionalEvents.Count; i++)
+            {
+                Scan(additionalEvents[i]);
+            }
+        }
+
+        List<(string, string?, string)> result = new(openLocks.Count);
+        foreach ((string csId, string target) in insertionOrder)
+        {
+            if (openLocks.TryGetValue((csId, target), out string? execId))
+            {
+                result.Add((csId, execId, target));
+            }
+        }
+
+        return result;
+    }
+
+    static int CountUnreleasedLocks(IReadOnlyList<HistoryEvent> history, int historyCount)
+        => CollectUnreleasedLocks(history, historyCount).Count;
+
+    static void AppendMissingUnlockOutboxMessages(
+        ActiveInstanceState state,
+        IReadOnlyList<HistoryEvent> history,
+        int historyCount,
+        List<HistoryEvent> batchEvents,
+        List<OutboxMessageRecord> outboxMessages,
+        DateTimeOffset commitTime)
+    {
+        List<(string CsId, string? OwnerExecId, string TargetEntity)> missing = CollectUnreleasedLocks(
+            history,
+            historyCount,
+            batchEvents);
+        if (missing.Count == 0)
+        {
+            return;
+        }
+
+        string orchSenderKey = $"orch:{state.InstanceId}:{state.ExecutionId}";
+        foreach ((string csId, string? ownerExecId, string targetEntity) in missing)
+        {
+            DateTimeOffset ts = state.AllocateMonotonicOutboxTimestamp(commitTime);
+            long seq = state.NextOutboxSequence++;
+            EntityUnlockSentEvent unlockEv = new(
+                EventId: -1,
+                Timestamp: ts,
+                CriticalSectionId: csId,
+                ParentInstanceId: state.InstanceId,
+                TargetInstanceId: targetEntity)
+            {
+                ParentExecutionId = ownerExecId ?? state.ExecutionId,
+            };
+            batchEvents.Add(unlockEv);
+            outboxMessages.Add(new OutboxMessageRecord(
+                MessageId: $"{state.ExecutionId}-{seq:D10}-eunlock-auto",
+                Kind: MessageKinds.EntityUnlock,
+                TargetInstanceId: targetEntity,
+                Event: unlockEv)
+            {
+                SenderKey = orchSenderKey,
+                SenderSequence = seq,
+                SourceEpoch = state.PartitionEpoch,
+            });
+        }
+    }
+
+    void EnsureSerializerSupportsEntities()
+    {
+        if (this.serializer is NdjsonHistoryLogSerializer
+            || Volatile.Read(ref this.customSerializerEntityValidated) != 0)
+        {
+            return;
+        }
+
+        DateTimeOffset probeTime = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        HistoryLogBatch probe = new(
+            [
+                new EntityLockRequestedEvent(1, probeTime, "cs-1", ["@c@a", "@c@b"], 0, "orch-1") { ParentExecutionId = "exec-1" },
+                new EntityLockGrantedEvent(-1, probeTime, "cs-1"),
+                new EntityOperationCalledEvent(2, probeTime, "req-1", "Add", null, "1", "orch-1", "exec-1", "@c@a") { CriticalSectionId = "cs-1" },
+                new EntityOperationCompletedEvent(-1, probeTime, "req-1", "2"),
+                new EntityUnlockSentEvent(3, probeTime, "cs-1", "orch-1", "@c@a") { ParentExecutionId = "exec-1" },
+            ]);
+        ReadOnlyMemory<byte> encoded = this.serializer.Serialize(probe);
+        IReadOnlyList<HistoryLogBatch> decoded = this.serializer.Deserialize(encoded, out bool truncated);
+        if (truncated
+            || decoded.Count != 1
+            || decoded[0].Events.Count != 5
+            || decoded[0].Events[0] is not EntityLockRequestedEvent { CriticalSectionId: "cs-1", LockSet.Count: 2 }
+            || decoded[0].Events[2] is not EntityOperationCalledEvent { RequestId: "req-1" }
+            || decoded[0].Events[4] is not EntityUnlockSentEvent { CriticalSectionId: "cs-1" })
+        {
+            throw new NotSupportedException(
+                $"Custom IHistoryLogSerializer '{this.serializer.GetType().FullName}' does not round-trip durable entity history events.");
+        }
+
+        Volatile.Write(ref this.customSerializerEntityValidated, 1);
     }
 
     static void CompleteWaiters(List<PendingInboxItem> items)

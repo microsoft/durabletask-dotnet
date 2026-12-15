@@ -184,6 +184,8 @@ internal sealed class WorkerPoolManager : IAsyncDisposable
     {
         List<string> leftoverActive = [];
         List<string> leftoverInbox = [];
+        List<string> leftoverBacklog = [];
+        List<string> leftoverTimers = [];
         List<RemainingInstanceBlob> remainingInstances = [];
 
         await foreach (BlobItem blob in this.inspectionContainer
@@ -198,6 +200,14 @@ internal sealed class WorkerPoolManager : IAsyncDisposable
             {
                 leftoverInbox.Add(blob.Name);
             }
+            else if (blob.Name.StartsWith("backlog/", StringComparison.Ordinal))
+            {
+                leftoverBacklog.Add(blob.Name);
+            }
+            else if (blob.Name.StartsWith("timers/", StringComparison.Ordinal))
+            {
+                leftoverTimers.Add(blob.Name);
+            }
             else if (blob.Name.StartsWith("instances/", StringComparison.Ordinal))
             {
                 string status = blob.Metadata.TryGetValue("status", out string? s) ? s : "<unknown>";
@@ -206,7 +216,7 @@ internal sealed class WorkerPoolManager : IAsyncDisposable
             }
         }
 
-        return new DrainInspectionResult(leftoverActive, leftoverInbox, remainingInstances);
+        return new DrainInspectionResult(leftoverActive, leftoverInbox, leftoverBacklog, leftoverTimers, remainingInstances);
     }
 
     /// <summary>
@@ -329,6 +339,7 @@ internal sealed class WorkerPoolManager : IAsyncDisposable
         storage.PartitionCount = this.options.Partitions;
         storage.WorkerId = workerId;
         storage.IdleInstanceEvictionTimeout = this.options.IdleInstanceEvictionTimeout;
+        storage.EntityDedupeRetention = TimeSpan.FromSeconds(15);
 
         storage.AutoPurge.TimeToLive = this.options.TimeToLive;
         storage.AutoPurge.FailedTimeToLive = this.options.FailedTimeToLive;
@@ -380,4 +391,6 @@ internal readonly record struct RemainingInstanceBlob(string BlobName, string St
 internal sealed record DrainInspectionResult(
     IReadOnlyList<string> ActiveBlobs,
     IReadOnlyList<string> InboxBlobs,
+    IReadOnlyList<string> BacklogBlobs,
+    IReadOnlyList<string> TimerBlobs,
     IReadOnlyList<RemainingInstanceBlob> InstanceBlobs);

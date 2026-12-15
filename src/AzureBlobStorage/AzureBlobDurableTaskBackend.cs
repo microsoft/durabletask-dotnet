@@ -6,6 +6,7 @@ using System.Collections.Immutable;
 using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
 using Microsoft.DurableTask.Client;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Worker;
 using Microsoft.DurableTask.Worker.Execution;
@@ -33,9 +34,19 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
     readonly string workerId;
     readonly SemaphoreSlim orchestrationConcurrency;
     readonly SemaphoreSlim activityConcurrency;
+    readonly SemaphoreSlim entityConcurrency;
+    readonly SemaphoreSlim outboxDeliveryConcurrency;
     readonly ConcurrentDictionary<string, ActiveInstanceState> activeInstances = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<EntityInstanceId, ActiveEntityState> activeEntities = new();
     readonly ConcurrentDictionary<string, RecoveryRetryEntry> pendingRecoveryRetries = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<EntityInstanceId, RecoveryRetryEntry> pendingEntityRecoveryRetries = new();
     readonly ConcurrentDictionary<string, Task<bool>> inFlightRecoveries = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<EntityInstanceId, Task<bool>> inFlightEntityRecoveries = new();
+    readonly ConcurrentDictionary<string, byte> instancesWithPendingOutboxRetry = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<EntityInstanceId, byte> entitiesWithPendingOutboxRetry = new();
+    readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> localUploadedInboxBlobsByTarget = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, string> localUploadedInboxBlobTargets = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, byte> inFlightInboxBlobs = new(StringComparer.Ordinal);
     readonly CancellationTokenSource disposeCts = new();
     readonly Lock containerInitLock = new();
 
@@ -43,7 +54,9 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
     WorkerRuntimeContext? workerContext;
     CancellationTokenSource? workerCts;
     Task? recoveryRetryLoopTask;
+    Task? entityTimerPollLoopTask;
     TaskCompletionSource workerReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int customSerializerEntityValidated;
     int disposed;
 
     /// <summary>
@@ -86,6 +99,8 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
             : Guid.NewGuid().ToString("N");
         this.orchestrationConcurrency = new SemaphoreSlim(options.MaxConcurrentOrchestrations, options.MaxConcurrentOrchestrations);
         this.activityConcurrency = new SemaphoreSlim(options.MaxConcurrentActivities, options.MaxConcurrentActivities);
+        this.entityConcurrency = new SemaphoreSlim(options.MaxConcurrentEntities, options.MaxConcurrentEntities);
+        this.outboxDeliveryConcurrency = new SemaphoreSlim(options.MaxConcurrentOutboxDeliveries, options.MaxConcurrentOutboxDeliveries);
     }
 
     /// <summary>
@@ -102,6 +117,11 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
     /// Gets the count of currently owned active instances in memory.
     /// </summary>
     internal int ActiveInstanceCount => this.activeInstances.Count;
+
+    /// <summary>
+    /// Gets the count of currently cached active entities in memory.
+    /// </summary>
+    internal int ActiveEntityCount => this.activeEntities.Count;
 
     string GetInstanceBlobName(string instanceId)
         => BlobNaming.InstanceBlobName(instanceId, this.instanceBlobExtension);
@@ -171,6 +191,7 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
 
             this.partitionRebalanceLoopTask = Task.Run(() => this.RunPartitionRebalanceLoopAsync(linkedCts.Token), CancellationToken.None);
             this.inboxPollLoopTask = Task.Run(() => this.RunInboxPollLoopAsync(linkedCts.Token), CancellationToken.None);
+            this.entityTimerPollLoopTask = Task.Run(() => this.RunEntityTimerPollLoopAsync(linkedCts.Token), CancellationToken.None);
             this.idleEvictionLoopTask = Task.Run(() => this.RunIdleEvictionLoopAsync(linkedCts.Token), CancellationToken.None);
             this.recoveryRetryLoopTask = Task.Run(() => this.RunRecoveryRetryLoopAsync(linkedCts.Token), CancellationToken.None);
             if (this.options.AutoPurge.IsEnabled)
@@ -215,6 +236,7 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
         [
             Interlocked.Exchange(ref this.partitionRebalanceLoopTask, null),
             Interlocked.Exchange(ref this.inboxPollLoopTask, null),
+            Interlocked.Exchange(ref this.entityTimerPollLoopTask, null),
             Interlocked.Exchange(ref this.idleEvictionLoopTask, null),
             Interlocked.Exchange(ref this.recoveryRetryLoopTask, null),
             Interlocked.Exchange(ref this.autoPurgeQueueLoopTask, null),
@@ -260,7 +282,10 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
         await this.StopWorkerAsync().ConfigureAwait(false);
         this.orchestrationConcurrency.Dispose();
         this.activityConcurrency.Dispose();
+        this.entityConcurrency.Dispose();
+        this.outboxDeliveryConcurrency.Dispose();
         this.inboxWakeSignal.Dispose();
+        this.entityTimerWakeSignal.Dispose();
         this.purgeQueueWakeSignal.Dispose();
         this.purgeSweepWakeSignal.Dispose();
         this.disposeCts.Dispose();
@@ -615,7 +640,24 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
 
         public HashSet<string> ProcessedMessageIds { get; } = new(StringComparer.Ordinal);
 
+        public Dictionary<string, TaskCompletionSource> InFlightMessageWaiters { get; } = new(StringComparer.Ordinal);
+
         public IReadOnlyList<string>? CarriedProcessedMessageIds { get; set; }
+
+        public long NextOutboxSequence { get; set; } = 1;
+
+        public DateTimeOffset LastOutboxTimestampUtc { get; set; }
+
+        public DateTimeOffset? OutboxAckPendingSinceUtc { get; set; }
+
+        public DateTimeOffset AllocateMonotonicOutboxTimestamp(DateTimeOffset now)
+        {
+            DateTimeOffset next = now > this.LastOutboxTimestampUtc
+                ? now
+                : this.LastOutboxTimestampUtc.AddTicks(1);
+            this.LastOutboxTimestampUtc = next;
+            return next;
+        }
 
         public Queue<PendingInboxItem> Inbox { get; } = new();
 
@@ -763,6 +805,12 @@ public sealed partial class AzureBlobDurableTaskBackend : IAsyncDisposable
                         }
                     }
 
+                    foreach (TaskCompletionSource inFlight in this.InFlightMessageWaiters.Values)
+                    {
+                        waiters.Add(inFlight);
+                    }
+
+                    this.InFlightMessageWaiters.Clear();
                     this.PreStartBuffer.Clear();
                     this.IsAwaitingScheduledStart = false;
                     this.PendingScheduledStart = null;

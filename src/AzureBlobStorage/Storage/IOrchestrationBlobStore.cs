@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.Client;
+using Microsoft.DurableTask.Entities;
 
 namespace Microsoft.DurableTask.AzureBlobStorage.Storage;
 
@@ -64,20 +65,33 @@ internal interface IOrchestrationBlobStore
         CancellationToken cancellationToken);
 
     /// <summary>
+    /// Downloads a blob's bytes starting at <paramref name="offset"/>, or returns <c>null</c> if not found.
+    /// If <paramref name="offset"/> is at or beyond the blob's current length, returns empty bytes with current metadata and ETag.
+    /// </summary>
+    Task<BlobDownloadData?> DownloadRangeAsync(
+        string blobName,
+        long offset,
+        long? maxBytes,
+        CancellationToken cancellationToken);
+
+    /// <summary>
     /// Reads a blob's metadata, byte length, ETag, and committed block count without downloading its body.
     /// </summary>
     Task<BlobPropertiesData?> GetPropertiesAsync(string blobName, CancellationToken cancellationToken);
 
     /// <summary>
     /// Uploads (creates or overwrites) a block blob. When <paramref name="ifNoneMatch"/> is <c>true</c>,
-    /// throws <see cref="BlobAlreadyExistsException"/> if the blob already exists.
+    /// throws <see cref="BlobAlreadyExistsException"/> if the blob already exists. When <paramref name="expectedETag"/>
+    /// is specified, throws <see cref="BlobLeaseFencedException"/> if the ETag does not match.
     /// </summary>
     Task<string> UploadBlockBlobAsync(
         string blobName,
         ReadOnlyMemory<byte> content,
         IDictionary<string, string>? metadata,
         bool ifNoneMatch,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? expectedETag = null,
+        string? contentType = null);
 
     /// <summary>
     /// Deletes a blob if it exists, optionally fenced by a lease ID or ETag.
@@ -172,8 +186,14 @@ internal static class BlobNaming
     public const string HubConfigBlobName = "hub.json";
     public const string PartitionsPrefix = "partitions/";
     public const string InstancesPrefix = "instances/";
+    public const string EntitiesPrefix = "entities/";
+    public const string EntityBacklogPrefix = "backlog/";
+    public const string EntityTimersPrefix = "timers/";
     public const string ActivePrefix = "active/";
     public const string InboxPrefix = "inbox/";
+
+    const string EntityFileExtension = ".json";
+    const string EntityActiveMarkerSuffix = "/entity";
 
     const int MaxEncodedTagsMetadataLength = 2048;
     // Leave headroom below Azure Blob Storage's 8,192-byte metadata limit for header framing
@@ -207,6 +227,179 @@ internal static class BlobNaming
     public static string PartitionActivePrefix(int partitionId) => $"{ActivePrefix}p{partitionId:D3}/";
 
     public static string PartitionInboxPrefix(int partitionId) => $"{InboxPrefix}p{partitionId:D3}/";
+
+    public static string PartitionTimersPrefix(int partitionId) => $"{EntityTimersPrefix}p{partitionId:D3}/";
+
+    public static string EncodeEntitySegment(EntityInstanceId entityId)
+        => $"@{EncodeCore(entityId.Name, escapeTrailingDot: false)}@{EncodeInstanceId(entityId.Key)}";
+
+    public static bool TryDecodeEntitySegment(string segment, out EntityInstanceId entityId)
+    {
+        entityId = default;
+        if (string.IsNullOrEmpty(segment) || segment[0] != '@')
+        {
+            return false;
+        }
+
+        int secondAt = segment.IndexOf('@', 1);
+        if (secondAt <= 1)
+        {
+            return false;
+        }
+
+        try
+        {
+            string name = Uri.UnescapeDataString(segment[1..secondAt]);
+            string key = Uri.UnescapeDataString(segment[(secondAt + 1)..]);
+            if (string.IsNullOrEmpty(name) || name.Contains('@'))
+            {
+                return false;
+            }
+
+            entityId = new EntityInstanceId(name, key);
+            return true;
+        }
+        catch (UriFormatException)
+        {
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    public static string EntityBlobName(EntityInstanceId entityId)
+        => $"{EntitiesPrefix}{EncodeEntitySegment(entityId)}{EntityFileExtension}";
+
+    public static bool TryParseEntityBlobName(string blobName, out EntityInstanceId entityId)
+    {
+        entityId = default;
+        if (!blobName.StartsWith(EntitiesPrefix, StringComparison.Ordinal)
+            || !blobName.EndsWith(EntityFileExtension, StringComparison.Ordinal)
+            || blobName.Length <= EntitiesPrefix.Length + EntityFileExtension.Length)
+        {
+            return false;
+        }
+
+        string segment = blobName[EntitiesPrefix.Length..^EntityFileExtension.Length];
+        return TryDecodeEntitySegment(segment, out entityId);
+    }
+
+    public static string EntityActiveBlobName(int partitionId, EntityInstanceId entityId)
+        => $"{ActivePrefix}p{partitionId:D3}/{EncodeEntitySegment(entityId)}{EntityActiveMarkerSuffix}";
+
+    public static bool TryParseEntityActiveMarkerPath(
+        string blobName,
+        int expectedPartitionId,
+        out EntityInstanceId entityId)
+    {
+        entityId = default;
+        string prefix = PartitionActivePrefix(expectedPartitionId);
+        if (!blobName.StartsWith(prefix, StringComparison.Ordinal)
+            || !blobName.EndsWith(EntityActiveMarkerSuffix, StringComparison.Ordinal)
+            || blobName.Length <= prefix.Length + EntityActiveMarkerSuffix.Length)
+        {
+            return false;
+        }
+
+        string segment = blobName[prefix.Length..^EntityActiveMarkerSuffix.Length];
+        return segment.Length > 0 && segment[0] == '@' && TryDecodeEntitySegment(segment, out entityId);
+    }
+
+    public static string EntityBacklogBlobName(int partitionId, EntityInstanceId entityId, int segmentNo)
+        => $"{EntityBacklogPrefix}p{partitionId:D3}/{EncodeEntitySegment(entityId)}/s{segmentNo:D6}.jsonl";
+
+    public static string EntityTimerBlobName(int partitionId, DateTimeOffset dueTimeUtc, string messageId)
+        => $"{EntityTimersPrefix}p{partitionId:D3}/{dueTimeUtc.UtcTicks:D19}-{EncodeInstanceId(messageId)}";
+
+    public static bool TryParseEntityTimerBlobDueTicks(string blobName, int expectedPartitionId, out long dueTicks)
+    {
+        dueTicks = 0;
+        string prefix = PartitionTimersPrefix(expectedPartitionId);
+        if (!blobName.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> remainder = blobName.AsSpan(prefix.Length);
+        int dash = remainder.IndexOf('-');
+        if (dash <= 0)
+        {
+            return false;
+        }
+
+        return long.TryParse(remainder[..dash], NumberStyles.None, CultureInfo.InvariantCulture, out dueTicks);
+    }
+
+    public static void ValidateEntityId(EntityInstanceId entityId)
+    {
+        if (string.IsNullOrEmpty(entityId.Name))
+        {
+            throw new ArgumentException("Entity name must not be null or empty.", nameof(entityId));
+        }
+
+        ValidateUtf16Surrogates(entityId.Name, nameof(entityId));
+        ValidateUtf16Surrogates(entityId.Key, nameof(entityId));
+
+        const int AzureMaxBlobNameLength = 1024;
+        string backlogPath = EntityBacklogBlobName(255, entityId, 999999);
+        string activePath = EntityActiveBlobName(255, entityId);
+        if (backlogPath.Length > AzureMaxBlobNameLength || activePath.Length > AzureMaxBlobNameLength)
+        {
+            throw new ArgumentException(
+                $"Encoded entity ID '{entityId}' exceeds Azure Blob Storage's maximum supported blob path length.",
+                nameof(entityId));
+        }
+    }
+
+    public static string EntityPrefixFilter(string? instanceIdStartsWith)
+    {
+        if (string.IsNullOrEmpty(instanceIdStartsWith) || instanceIdStartsWith == "@")
+        {
+            return EntitiesPrefix;
+        }
+
+        string normalized = instanceIdStartsWith[0] == '@' ? instanceIdStartsWith : $"@{instanceIdStartsWith}";
+        int secondAt = normalized.IndexOf('@', 1);
+        if (secondAt < 0)
+        {
+            string namePrefix = TrimTrailingHighSurrogate(normalized[1..].ToLowerInvariant());
+            return $"{EntitiesPrefix}@{EncodeCore(namePrefix, escapeTrailingDot: false)}";
+        }
+
+        string namePart = normalized[1..secondAt].ToLowerInvariant();
+        string keyPrefix = TrimTrailingHighSurrogate(normalized[(secondAt + 1)..].TrimEnd('.'));
+        return $"{EntitiesPrefix}@{EncodeCore(namePart, escapeTrailingDot: false)}@{EncodeCore(keyPrefix, escapeTrailingDot: false)}";
+    }
+
+    static string TrimTrailingHighSurrogate(string value)
+    {
+        return value.Length > 0 && char.IsHighSurrogate(value[^1])
+            ? value[..^1]
+            : value;
+    }
+
+    static void ValidateUtf16Surrogates(string value, string paramName)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+                {
+                    throw new ArgumentException("Identifier contains an unpaired UTF-16 surrogate character.", paramName);
+                }
+
+                i++;
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                throw new ArgumentException("Identifier contains an unpaired UTF-16 surrogate character.", paramName);
+            }
+        }
+    }
 
     /// <summary>
     /// Builds a per-execution active marker path (<c>active/pNNN/{encodedInstanceId}/{encodedExecutionId}</c>)
@@ -633,6 +826,110 @@ internal static class BlobNaming
         return true;
     }
 
+    public static Dictionary<string, string> CreateEntityBlobMetadata(
+        bool hasState,
+        DateTimeOffset lastModifiedUtc,
+        int backlogCount,
+        bool cleanable,
+        long epoch,
+        string? commitId,
+        string? lockedByInstanceId = null,
+        string? lockOwnerExecutionId = null,
+        string? lockCriticalSectionId = null)
+    {
+        Dictionary<string, string> metadata = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["hasstate"] = hasState ? "1" : "0",
+            ["lastmodified"] = lastModifiedUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+            ["backlog"] = Math.Max(0, backlogCount).ToString(CultureInfo.InvariantCulture),
+            ["cleanable"] = cleanable ? "1" : "0",
+            ["epoch"] = epoch.ToString(CultureInfo.InvariantCulture),
+        };
+
+        if (!string.IsNullOrEmpty(commitId))
+        {
+            metadata["commitid"] = commitId;
+        }
+
+        if (!string.IsNullOrEmpty(lockedByInstanceId))
+        {
+            metadata["lockedby"] = Uri.EscapeDataString(lockedByInstanceId);
+            if (!string.IsNullOrEmpty(lockOwnerExecutionId))
+            {
+                metadata["lockexec"] = Uri.EscapeDataString(lockOwnerExecutionId);
+            }
+
+            if (!string.IsNullOrEmpty(lockCriticalSectionId))
+            {
+                metadata["lockcs"] = Uri.EscapeDataString(lockCriticalSectionId);
+            }
+        }
+
+        if (EstimateMetadataBytes(metadata) > MaxTotalMetadataBytes)
+        {
+            throw new ArgumentException(
+                "Entity blob metadata exceeds the Azure Blob Storage 8 KiB metadata limit.");
+        }
+
+        return metadata;
+    }
+
+    public static bool TryReadEntityMetadataSummary(
+        EntityInstanceId entityId,
+        IReadOnlyDictionary<string, string> metadata,
+        out EntityMetadataSummary summary)
+    {
+        if (!TryGetCaseInsensitive(metadata, "hasstate", out string? rawHasState))
+        {
+            summary = default!;
+            return false;
+        }
+
+        bool hasState = string.Equals(rawHasState, "1", StringComparison.Ordinal)
+            || string.Equals(rawHasState, "true", StringComparison.OrdinalIgnoreCase);
+
+        DateTimeOffset lastModified = TryGetCaseInsensitive(metadata, "lastmodified", out string? rawModified)
+            && DateTimeOffset.TryParse(rawModified, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedMod)
+                ? parsedMod
+                : default;
+
+        int backlog = TryGetCaseInsensitive(metadata, "backlog", out string? rawBacklog)
+            && int.TryParse(rawBacklog, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBacklog)
+                ? Math.Max(0, parsedBacklog)
+                : 0;
+
+        bool cleanable = TryGetCaseInsensitive(metadata, "cleanable", out string? rawCleanable)
+            && (string.Equals(rawCleanable, "1", StringComparison.Ordinal)
+                || string.Equals(rawCleanable, "true", StringComparison.OrdinalIgnoreCase));
+
+        long epoch = ReadEpoch(metadata);
+        string? commitId = TryGetCaseInsensitive(metadata, "commitid", out string? rawCommit) && !string.IsNullOrEmpty(rawCommit)
+            ? rawCommit
+            : null;
+        string? lockedBy = TryGetCaseInsensitive(metadata, "lockedby", out string? rawLockedBy) && !string.IsNullOrEmpty(rawLockedBy)
+            ? Uri.UnescapeDataString(rawLockedBy)
+            : null;
+        string? lockExec = TryGetCaseInsensitive(metadata, "lockexec", out string? rawLockExec) && !string.IsNullOrEmpty(rawLockExec)
+            ? Uri.UnescapeDataString(rawLockExec)
+            : null;
+        string? lockCs = TryGetCaseInsensitive(metadata, "lockcs", out string? rawLockCs) && !string.IsNullOrEmpty(rawLockCs)
+            ? Uri.UnescapeDataString(rawLockCs)
+            : null;
+
+        summary = new EntityMetadataSummary(
+            entityId,
+            hasState,
+            lastModified,
+            backlog,
+            cleanable,
+            epoch,
+            commitId,
+            lockedBy,
+            lockExec,
+            lockCs);
+        return true;
+    }
+
     public static long ReadEpoch(IReadOnlyDictionary<string, string> metadata)
     {
         return TryGetCaseInsensitive(metadata, "epoch", out string? rawEpoch)
@@ -662,6 +959,18 @@ internal static class BlobNaming
         return false;
     }
 }
+
+internal sealed record EntityMetadataSummary(
+    EntityInstanceId EntityId,
+    bool HasState,
+    DateTimeOffset LastModifiedTime,
+    int BacklogQueueSize,
+    bool IsCleanable,
+    long Epoch,
+    string? CommitId,
+    string? LockedBy,
+    string? LockOwnerExecutionId,
+    string? LockCriticalSectionId);
 
 internal sealed record InstanceMetadataSummary(
     string InstanceId,

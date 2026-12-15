@@ -344,6 +344,39 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
         }
     }
 
+    public Task<BlobDownloadData?> DownloadRangeAsync(
+        string blobName,
+        long offset,
+        long? maxBytes,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Interlocked.Increment(ref this.downloadCallCount);
+
+        lock (this.syncRoot)
+        {
+            if (!this.blobs.TryGetValue(blobName, out SimulatedBlob? blob))
+            {
+                return Task.FromResult<BlobDownloadData?>(null);
+            }
+
+            Dictionary<string, string> metaCopy = new(blob.Metadata, StringComparer.OrdinalIgnoreCase);
+            if (offset >= blob.Content.Count)
+            {
+                return Task.FromResult<BlobDownloadData?>(
+                    new BlobDownloadData(ReadOnlyMemory<byte>.Empty, metaCopy, blob.Content.Count, blob.ETag, blob.CommittedBlockCount));
+            }
+
+            int start = (int)Math.Max(0, offset);
+            int available = blob.Content.Count - start;
+            int length = maxBytes is { } limit ? (int)Math.Min(available, limit) : available;
+            byte[] slice = new byte[length];
+            blob.Content.CopyTo(start, slice, 0, length);
+            return Task.FromResult<BlobDownloadData?>(
+                new BlobDownloadData(slice, metaCopy, blob.Content.Count, blob.ETag, blob.CommittedBlockCount));
+        }
+    }
+
     public Task<BlobPropertiesData?> GetPropertiesAsync(string blobName, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -367,7 +400,9 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
         ReadOnlyMemory<byte> content,
         IDictionary<string, string>? metadata,
         bool ifNoneMatch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? expectedETag = null,
+        string? contentType = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         this.OnBeforeMutation?.Invoke("UploadBlockBlob", blobName);
@@ -375,9 +410,20 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
         string newETag;
         lock (this.syncRoot)
         {
-            if (ifNoneMatch && this.blobs.ContainsKey(blobName))
+            bool exists = this.blobs.TryGetValue(blobName, out SimulatedBlob? existing);
+            if (ifNoneMatch && exists)
             {
                 throw new BlobAlreadyExistsException($"Blob '{blobName}' already exists.");
+            }
+
+            if (!string.IsNullOrEmpty(expectedETag))
+            {
+                if (!exists || existing is null)
+                {
+                    throw new BlobLeaseFencedException($"Blob '{blobName}' does not exist for expected ETag '{expectedETag}'.");
+                }
+
+                this.ValidateETagLocked(existing, expectedETag);
             }
 
             SimulatedBlob blob = new(isAppendBlob: false, this.NextETag())
@@ -385,6 +431,7 @@ internal sealed class InMemoryOrchestrationBlobStore : IOrchestrationBlobStore
                 Metadata = metadata is not null
                     ? new Dictionary<string, string>(metadata, StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                ContentType = contentType,
             };
             blob.Content.AddRange(content.Span);
             this.blobs[blobName] = blob;

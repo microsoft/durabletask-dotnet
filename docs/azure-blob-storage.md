@@ -16,7 +16,7 @@ This backend is designed for **API scenarios** where you want durable execution 
 - **Multi-worker concurrency and live failover**: Workers dynamically balance a fixed set of partitions (default: `4`, immutable after hub creation). If one worker crashes, surviving workers acquire its expired partition leases and resume in-progress workflows without restarting.
 - **Low idle overhead**: Idle waiting orchestrations evict their history from memory while keeping lightweight timers in memory and renewing only the `P` partition leases.
 
-**Current scope**: Supports orchestrations, activities, timers, external events, sub-orchestrations, retries, `ContinueAsNew`, management/query APIs, multi-worker partition balancing, durable outbox delivery, and live crash recovery. Durable Entities are not included in this initial release.
+**Current scope**: Supports orchestrations, activities, timers, external events, sub-orchestrations, retries, `ContinueAsNew`, Durable Entities and distributed entity locking (critical sections), management/query APIs, multi-worker partition balancing, durable outbox delivery, and live crash recovery.
 
 ## Getting Started
 
@@ -47,13 +47,16 @@ For a complete runnable example with Azurite setup instructions, see [samples/Az
 
 ## How Storage Is Organized
 
-Everything lives in one blob container (default: `durabletask`) under five paths:
+Everything lives in one blob container (default: `durabletask`) under these paths:
 
 - **`hub.json` (Block Blob)** — Immutable hub configuration created once on startup. Stores `partitionCount` (default `4`) and prevents workers or clients from connecting with a different partition count later.
 - **`partitions/p<NNN>` and `partitions/w-<workerId>` (Block Blobs)** — `p<NNN>` (`p000`–`p003` by default) is one lease blob per partition. Each active worker also holds a renewed lease on a worker presence blob (`w-<workerId>`). Workers list `partitions/` in one call to count leased `w-*` blobs, calculate fair-share partition ownership, and delete expired `w-*` markers left by crashed workers.
 - **`instances/<id>.jsonl` (Append Blob)** — The durable event log for one orchestration (using the `.jsonl` extension and `application/x-ndjson` `Content-Type` from the default NDJSON serializer; custom `IHistoryLogSerializer` implementations can override `FileExtension` and `ContentType`). Each committed turn appends one line fenced by `If-Match: <ETag>` and `If-Append-Position-Equal`. HTTP metadata headers (`status`, `name`, `epoch`, `createdat`, `lastupdatedat`, `tags`) serve status checks and queries without downloading the log.
-- **`active/p<NNN>/<id>` (Block Blob)** — A partitioned marker that exists only while an orchestration is pending, running, or suspended. It is deleted only after final metadata updates and terminal outbox deliveries finish.
-- **`inbox/p<NNN>/<msgId>` (Block Blob)** — A durable inbox for cross-worker client commands, cold client starts, and idempotent cross-instance outbox deliveries. Hot same-worker calls bypass the inbox completely.
+- **`entities/@<name>@<key>.json` (Block Blob)** — Current state, lock metadata, per-sender deduplication watermarks, backlog cursor, and undelivered outbox for one durable entity. Updated atomically in one `If-Match`-fenced `PUT` with summary metadata headers (`hasstate`, `lockedby`, `lastmodified`, `backlog`, `cleanable`, `epoch`, `commitid`).
+- **`backlog/p<NNN>/@<name>@<key>/s<NNNNNN>.jsonl` (Append Blob)** — Per-entity overflow backlog created only when a locked or busy entity receives blocked non-owner messages. Spills an entire inbox poll in one `AppendBlock` call and drains in FIFO order on unlock via range reads.
+- **`timers/p<NNN>/<dueTicks>-<msgId>` (Block Blob)** — Future-scheduled entity signals (`SignalEntityOptions.SignalTime`). Senders write scheduled signals here without touching the target entity blob or pinning an `active/` marker.
+- **`active/p<NNN>/<id>` (Block Blob)** — A partitioned marker that exists while an orchestration is pending, running, or suspended, or while an entity has undelivered outbox messages or an unlocked non-empty backlog.
+- **`inbox/p<NNN>/<msgId>` (Block Blob)** — A durable inbox for cross-worker client commands, cold client starts, and idempotent cross-instance outbox deliveries. Hot same-worker outbox calls use a local fast path when no local inbox uploads are pending for the target partition.
 
 > Instance IDs containing special characters (such as `/`, spaces, non-BMP Unicode, or a trailing `.`) are safely UTF-8 percent-encoded in blob names.
 
@@ -105,6 +108,16 @@ Azure Append Blobs allow at most 50,000 committed blocks per blob:
 ### Payloads larger than 4 MiB
 
 Azure Append Blobs cap a single append at 4 MiB. Larger turns are split automatically into sequential 4 MiB chunks. If a process crashes between chunks, recovery detects the incomplete line, appends a recovery marker (`{"aborted":true}`), and skips both lines on subsequent reads.
+
+### Durable Entities and Locking
+
+Durable Entities share the same partition leases (`partitions/pNNN`), inbox poller (`inbox/pNNN/`), and active recovery scan (`active/pNNN/`) as orchestrations:
+
+- **Transactional single-PUT commits**: Each entity stores its state, lock metadata, per-sender sequence watermarks, backlog cursor, and undelivered outbox in `entities/@<name>@<key>.json`. Eligible operations execute sequentially in one batch via `TaskEntityExecutor` and commit in one `If-Match`-fenced Block Blob `PUT` with a `commitid` header for safe retry reconciliation.
+- **Distributed locking (critical sections)**: `LockEntitiesAsync` acquires locks hop-by-hop in canonical sorted `(Name, Key)` order to prevent deadlocks. A backend-owned committed lock ledger releases all held locks on every terminal exit, termination, nondeterminism, history-limit failure, or reset.
+- **Append Blob backlog and control lane**: While an entity is locked, blocked non-owner messages spill in one `AppendBlock` call to `backlog/p<NNN>/@<name>@<key>/s<NNNNNN>.jsonl` so they do not rewrite the entity blob or stall `inbox/p<NNN>/`. Unlock and lock-owner calls bypass the backlog on a reserved control lane. When a backlog exceeds `MaxEntityBacklogBytes`, incoming two-way calls fail with `EntityBacklogLimitExceeded` while accepted signals are retained.
+- **Scheduled signals**: Signals with a future `SignalTime` write directly to `timers/p<NNN>/<dueTicks>-<msgId>` and fire when due without loading or rewriting the entity blob early.
+- **Storage cleanup**: `client.Entities.CleanEntityStorageAsync` releases orphaned locks (checking both terminal status and superseded execution IDs while keeping `Suspended` owners locked) and removes empty cleanable entities after `max(EntityDedupeRetention, 2 * IdleInstanceEvictionTimeout)`.
 
 ### Automatic Data Purge (TTL)
 
@@ -255,7 +268,11 @@ If a >4 MiB append is interrupted mid-write, recovery appends `{"aborted":true}`
 | `IdleInstanceEvictionTimeout` | `30s` | How long idle orchestration history stays in memory before eviction (timers stay in memory). |
 | `MaxAppendBlockSizeBytes` | `4 MiB` | Chunk threshold for automatic multi-block appends. |
 | `MaxHistoryBlobSizeBytes` | `64 MiB` | Maximum allowed history blob download size. |
-| `MaxConcurrentOrchestrations` / `MaxConcurrentActivities` | `64` / `128` | Per-worker concurrency limits. |
+| `MaxConcurrentOrchestrations` / `MaxConcurrentActivities` | `64` / `128` | Per-worker concurrency limits for orchestrations and activities. |
+| `MaxConcurrentEntities` / `MaxConcurrentOutboxDeliveries` | `64` / `64` | Per-worker concurrency limits for entity batch execution and parallel outbox delivery. |
+| `MaxEntityBlobSizeBytes` / `MaxEntityBacklogBytes` | `16 MiB` / `64 MiB` | Entity snapshot size cap and locked/slow entity backlog backpressure ceiling. |
+| `MaxLockSetSize` | `64` | Maximum number of entities locked in a single critical section. |
+| `EntityDedupeRetention` | `15m` | Minimum retention window for client deduplication records and empty entity cleanup. |
 | `HistoryLogSerializer` | NDJSON | Optional custom `IHistoryLogSerializer` implementation. |
 | `AutoPurge.TimeToLive` | `7d` | Default TTL after terminal completion. Set to `null` or `Timeout.InfiniteTimeSpan` to disable. Also supports `CompletedTimeToLive`, `FailedTimeToLive`, and `TerminatedTimeToLive` overrides. |
 | `AutoPurge.SweepInterval` / `InitialSweepDelay` | `15m` / `30s` | Partition-0 background fallback sweep interval and post-acquisition delay. |

@@ -3,6 +3,7 @@
 
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
 using Microsoft.DurableTask.Client;
+using Microsoft.DurableTask.Client.Entities;
 using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,6 +19,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
 {
     readonly AzureBlobDurableTaskBackend backend;
     readonly DurableTaskClientOptions options;
+    readonly AzureBlobDurableEntityClient entityClient;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AzureBlobDurableTaskClient"/> class.
@@ -51,7 +53,11 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
     {
         this.backend = backend ?? throw new ArgumentNullException(nameof(backend));
         this.options = options ?? new DurableTaskClientOptions();
+        this.entityClient = new AzureBlobDurableEntityClient(name, this.backend, this.options.DataConverter);
     }
+
+    /// <inheritdoc/>
+    public override DurableEntityClient Entities => this.entityClient;
 
     /// <inheritdoc/>
     public override ValueTask DisposeAsync() => default;
@@ -118,6 +124,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         ArgumentException.ThrowIfNullOrEmpty(eventName);
 
         string? serializedPayload = this.options.DataConverter.Serialize(eventPayload);
@@ -131,6 +138,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
 
         string? serializedOutput = this.options.DataConverter.Serialize(options?.Output);
         return this.backend.TerminateInstanceCoreAsync(instanceId, serializedOutput, options?.Recursive ?? false, cancellation);
@@ -143,6 +151,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.SuspendInstanceCoreAsync(instanceId, reason, cancellation);
     }
 
@@ -153,6 +162,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.ResumeInstanceCoreAsync(instanceId, reason, cancellation);
     }
 
@@ -163,6 +173,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.GetInstanceCoreAsync(instanceId, getInputsAndOutputs, this.options.DataConverter, cancellation);
     }
 
@@ -192,6 +203,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.WaitForInstanceStartCoreAsync(
             instanceId,
             getInputsAndOutputs,
@@ -206,6 +218,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.WaitForInstanceCompletionCoreAsync(
             instanceId,
             getInputsAndOutputs,
@@ -220,6 +233,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.PurgeInstanceCoreAsync(instanceId, options?.Recursive ?? false, cancellation);
     }
 
@@ -240,6 +254,7 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.RestartInstanceCoreAsync(instanceId, restartWithNewInstanceId, cancellation);
     }
 
@@ -249,6 +264,15 @@ public sealed class AzureBlobDurableTaskClient : DurableTaskClient
         CancellationToken cancellation = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(instanceId);
+        ThrowIfEntityId(instanceId, nameof(instanceId));
         return this.backend.GetHistoryCoreAsync(instanceId, cancellation);
+    }
+
+    static void ThrowIfEntityId(string instanceId, string paramName)
+    {
+        if (EntityInstanceId.IsEntityInstance(instanceId))
+        {
+            throw new ArgumentException("Instance IDs starting with '@' are reserved for entities.", paramName);
+        }
     }
 }

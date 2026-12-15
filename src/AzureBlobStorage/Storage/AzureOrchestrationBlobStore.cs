@@ -232,6 +232,97 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         }
     }
 
+    public async Task<BlobDownloadData?> DownloadRangeAsync(
+        string blobName,
+        long offset,
+        long? maxBytes,
+        CancellationToken cancellationToken)
+    {
+        if (offset <= 0)
+        {
+            return await this.DownloadAsync(blobName, maxBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        BlobClient blob = this.containerClient.GetBlobClient(blobName);
+        BlobDownloadOptions downloadOptions = new()
+        {
+            Range = new HttpRange(offset, maxBytes),
+        };
+
+        try
+        {
+            Response<BlobDownloadStreamingResult> response = await blob
+                .DownloadStreamingAsync(downloadOptions, cancellationToken)
+                .ConfigureAwait(false);
+
+            using BlobDownloadStreamingResult streaming = response.Value;
+            BlobDownloadDetails details = streaming.Details;
+
+            int initialCapacity = details.ContentLength is > 0 and <= int.MaxValue
+                ? (int)Math.Min(details.ContentLength, maxBytes ?? details.ContentLength)
+                : 4096;
+
+            using MemoryStream buffer = new(initialCapacity);
+            byte[] chunk = new byte[81920];
+            long totalRead = 0;
+
+            while (true)
+            {
+                int read = await streaming.Content.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+                if (maxBytes is { } streamLimit && totalRead > streamLimit)
+                {
+                    throw new InvalidDataException(
+                        $"Blob '{blobName}' range read exceeded limit ({streamLimit} bytes).");
+                }
+
+                buffer.Write(chunk, 0, read);
+            }
+
+            byte[] bytes = buffer.ToArray();
+            long fullLength = offset + bytes.Length;
+            if (!string.IsNullOrEmpty(details.ContentRange))
+            {
+                int slash = details.ContentRange.LastIndexOf('/');
+                if (slash >= 0 && long.TryParse(details.ContentRange[(slash + 1)..], out long parsedTotal))
+                {
+                    fullLength = parsedTotal;
+                }
+            }
+
+            return new BlobDownloadData(
+                bytes,
+                details.Metadata.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase),
+                fullLength,
+                details.ETag.ToString(),
+                details.BlobCommittedBlockCount);
+        }
+        catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.BlobNotFound)
+        {
+            return null;
+        }
+        catch (RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.InvalidRange || ex.Status == 416)
+        {
+            BlobPropertiesData? props = await this.GetPropertiesAsync(blobName, cancellationToken).ConfigureAwait(false);
+            if (props is null)
+            {
+                return null;
+            }
+
+            return new BlobDownloadData(
+                ReadOnlyMemory<byte>.Empty,
+                props.Metadata,
+                props.ContentLength,
+                props.ETag,
+                props.CommittedBlockCount);
+        }
+    }
+
     public async Task<BlobPropertiesData?> GetPropertiesAsync(string blobName, CancellationToken cancellationToken)
     {
         BlobClient blob = this.containerClient.GetBlobClient(blobName);
@@ -256,14 +347,25 @@ internal sealed class AzureOrchestrationBlobStore : IOrchestrationBlobStore
         ReadOnlyMemory<byte> content,
         IDictionary<string, string>? metadata,
         bool ifNoneMatch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? expectedETag = null,
+        string? contentType = null)
     {
         BlockBlobClient blockBlob = this.containerClient.GetBlockBlobClient(blobName);
         using Stream stream = CreateReadOnlyStream(content);
         BlobUploadOptions uploadOptions = new()
         {
             Metadata = metadata,
-            Conditions = ifNoneMatch ? new BlobRequestConditions { IfNoneMatch = ETag.All } : null,
+            HttpHeaders = !string.IsNullOrWhiteSpace(contentType)
+                ? new BlobHttpHeaders { ContentType = contentType }
+                : null,
+            Conditions = ifNoneMatch || !string.IsNullOrEmpty(expectedETag)
+                ? new BlobRequestConditions
+                {
+                    IfNoneMatch = ifNoneMatch ? ETag.All : null,
+                    IfMatch = !string.IsNullOrEmpty(expectedETag) ? new ETag(expectedETag) : null,
+                }
+                : null,
         };
 
         try

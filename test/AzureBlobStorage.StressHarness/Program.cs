@@ -3,6 +3,8 @@
 
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.DurableTask.Client.Entities;
+using Microsoft.DurableTask.Entities;
 
 namespace Microsoft.DurableTask.AzureBlobStorage.StressHarness;
 
@@ -111,7 +113,7 @@ internal static class Program
 
         if (!options.SkipDrain && !ctrlCCts.IsCancellationRequested)
         {
-            drainInspection = await WaitForPurgeDrainAsync(options, pool, metrics, gateFailures).ConfigureAwait(false);
+            drainInspection = await WaitForPurgeDrainAsync(options, pool, workloads, metrics, gateFailures).ConfigureAwait(false);
         }
         else if (options.SkipDrain)
         {
@@ -250,6 +252,7 @@ internal static class Program
     static async Task<DrainInspectionResult> WaitForPurgeDrainAsync(
         StressOptions options,
         WorkerPoolManager pool,
+        StressWorkloads workloads,
         MetricsCollector metrics,
         List<string> gateFailures)
     {
@@ -295,6 +298,16 @@ internal static class Program
             gateFailures.Add($"Found {inspection.InboxBlobs.Count} orphaned blob(s) in inbox/ after drain.");
         }
 
+        if (inspection.BacklogBlobs.Count > 0)
+        {
+            gateFailures.Add($"Found {inspection.BacklogBlobs.Count} orphaned blob(s) in backlog/ after drain.");
+        }
+
+        if (inspection.TimerBlobs.Count > 0)
+        {
+            gateFailures.Add($"Found {inspection.TimerBlobs.Count} orphaned blob(s) in timers/ after drain.");
+        }
+
         int retainedFailedObserved = 0;
         int retainedTerminatedObserved = 0;
         List<RemainingInstanceBlob> unexpected = [];
@@ -337,6 +350,73 @@ internal static class Program
         {
             gateFailures.Add(
                 $"Retained Terminated blob count mismatch: expected {metrics.ExpectedRetainedTerminatedBlobs}, observed {retainedTerminatedObserved}.");
+        }
+
+        // Verify entity lock conservation and zero leaked locks across all stress accounts!
+        int totalAccountBalance = 0;
+        for (int i = 0; i < StressWorkloads.EntityAccountCount; i++)
+        {
+            EntityInstanceId accId = new("StressAccount", $"acc-{i}");
+            EntityMetadata<int>? meta = await pool.ColdClient.Entities
+                .GetEntityAsync<int>(accId, includeState: true, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (meta is not null)
+            {
+                if (!string.IsNullOrEmpty(meta.LockedBy))
+                {
+                    gateFailures.Add($"Entity '{accId}' still has leaked lock held by '{meta.LockedBy}' after drain.");
+                }
+
+                if (meta.IncludesState)
+                {
+                    totalAccountBalance += meta.State;
+                }
+            }
+        }
+
+        if (totalAccountBalance != 0)
+        {
+            gateFailures.Add($"StressAccount balance conservation failed: expected net total 0, observed {totalAccountBalance}.");
+        }
+
+        // Verify StressHotLog backlog drain counts and zero leaked locks.
+        for (int b = 0; b < StressWorkloads.EntityHotLogCount; b++)
+        {
+            long expectedTotal = workloads.GetExpectedHotLogTotal(b);
+            if (expectedTotal == 0)
+            {
+                continue;
+            }
+
+            EntityInstanceId hotId = new("StressHotLog", $"hot-{b}");
+            EntityMetadata<int>? hotMeta = await pool.ColdClient.Entities
+                .GetEntityAsync<int>(hotId, includeState: true, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (hotMeta is null || !hotMeta.IncludesState)
+            {
+                gateFailures.Add($"Entity '{hotId}' missing after drain (expected count {expectedTotal}).");
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(hotMeta.LockedBy))
+                {
+                    gateFailures.Add($"Entity '{hotId}' still has leaked lock held by '{hotMeta.LockedBy}' after drain.");
+                }
+
+                if (hotMeta.State != expectedTotal)
+                {
+                    gateFailures.Add($"Entity '{hotId}' backlog drain mismatch: expected {expectedTotal}, observed {hotMeta.State}.");
+                }
+            }
+        }
+
+        // Run final CleanEntityStorageAsync and assert 0 orphaned locks were found!
+        CleanEntityStorageResult finalClean = await pool.ColdClient.Entities
+            .CleanEntityStorageAsync(CleanEntityStorageRequest.Default, continueUntilComplete: true, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (finalClean.OrphanedLocksReleased > 0)
+        {
+            gateFailures.Add($"Final CleanEntityStorageAsync found and released {finalClean.OrphanedLocksReleased} orphaned lock(s).");
         }
 
         return inspection;

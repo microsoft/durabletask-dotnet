@@ -218,8 +218,9 @@ sealed partial class NativeTaskOrchestrationContext
             Guid requestId = this.context.NewGuid();
             string requestKey = requestId.ToString();
             string? serializedInput = this.context.DataConverter.Serialize(input);
+            string? csId = this.criticalSectionId?.ToString();
 
-            this.context.EmitEntityOperationCall(id, operationName, requestKey, serializedInput, scheduledTime: null);
+            this.context.EmitEntityOperationCall(id, operationName, requestKey, serializedInput, scheduledTime: null, criticalSectionId: csId);
 
             EntityCallOutcome outcome = await this.WaitForCallOutcomeAsync(requestKey);
 

@@ -3,6 +3,7 @@
 
 using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
 using Microsoft.DurableTask.Worker.Execution;
 using Microsoft.Extensions.Logging;
@@ -16,13 +17,21 @@ public sealed partial class AzureBlobDurableTaskBackend
     async Task RecoverPartitionInstancesAsync(OwnedPartitionState partition, CancellationToken cancellationToken)
     {
         string partitionActivePrefix = BlobNaming.PartitionActivePrefix(partition.PartitionId);
-        // Group per-execution markers by instanceId so multiple generations for one instance are reconciled together.
+        // Group per-execution markers by instanceId so multiple generations for one instance are reconciled together,
+        // and collect '@'-prefixed entity recovery markers from the SAME single ListBlobs scan!
         Dictionary<string, List<(string BlobName, string ExecutionId)>> markersByInstance = new(StringComparer.Ordinal);
+        HashSet<EntityInstanceId> entityMarkers = [];
 
         await foreach (BlobListItemData item in this.store
             .ListBlobsAsync(partitionActivePrefix, includeMetadata: false, cancellationToken)
             .ConfigureAwait(false))
         {
+            if (BlobNaming.TryParseEntityActiveMarkerPath(item.Name, partition.PartitionId, out EntityInstanceId entityId))
+            {
+                entityMarkers.Add(entityId);
+                continue;
+            }
+
             if (BlobNaming.TryParseActiveMarkerPath(item.Name, partition.PartitionId, out string instanceId, out string execId))
             {
                 if (!markersByInstance.TryGetValue(instanceId, out var list))
@@ -35,14 +44,15 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
         }
 
-        if (markersByInstance.Count == 0)
+        if (markersByInstance.Count == 0 && entityMarkers.Count == 0)
         {
             return;
         }
 
         this.logger.LogInformation(
-            "Found {Count} active orchestration instance(s) in partition {PartitionId} (epoch {Epoch}) of container '{Container}'.",
+            "Found {InstanceCount} active orchestration(s) and {EntityCount} active entity marker(s) in partition {PartitionId} (epoch {Epoch}) of container '{Container}'.",
             markersByInstance.Count,
+            entityMarkers.Count,
             partition.PartitionId,
             partition.Epoch,
             this.options.ContainerName);
@@ -74,6 +84,63 @@ public sealed partial class AzureBlobDurableTaskBackend
                 this.ScheduleRecoveryRetry(pair.Key, isErrorFailure: true);
             }
         }
+
+        if (entityMarkers.Count > 0 && !partition.IsFenced)
+        {
+            await Parallel.ForEachAsync(
+                entityMarkers,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Min(16, entityMarkers.Count),
+                    CancellationToken = cancellationToken,
+                },
+                async (entityId, ct) =>
+                {
+                    if (partition.IsFenced)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        await this.RecoverSingleEntityInPartitionAsync(partition, entityId, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        this.logger.LogError(
+                            ex,
+                            "Error recovering entity '{EntityId}' in partition {PartitionId}. Scheduling retry.",
+                            entityId,
+                            partition.PartitionId);
+                        this.ScheduleEntityRecoveryRetry(entityId, isErrorFailure: true);
+                    }
+                }).ConfigureAwait(false);
+        }
+    }
+
+    void ScheduleEntityRecoveryRetry(EntityInstanceId entityId, bool isErrorFailure)
+    {
+        DateTimeOffset now = this.UtcNow();
+        this.pendingEntityRecoveryRetries.AddOrUpdate(
+            entityId,
+            _ => isErrorFailure
+                ? new RecoveryRetryEntry(1, now + this.options.RecoveryRetryInterval)
+                : new RecoveryRetryEntry(0, now + this.options.RecoveryRetryInterval),
+            (_, existing) =>
+            {
+                if (!isErrorFailure)
+                {
+                    return new RecoveryRetryEntry(0, now + this.options.RecoveryRetryInterval);
+                }
+
+                int nextFailures = existing.ConsecutiveErrors + 1;
+                double multiplier = Math.Pow(2, Math.Min(nextFailures - 1, 5));
+                TimeSpan delay = TimeSpan.FromTicks((long)(this.options.RecoveryRetryInterval.Ticks * multiplier));
+                return new RecoveryRetryEntry(nextFailures, now + delay);
+            });
     }
 
     const int MaxPermanentRecoveryErrors = 5;
@@ -92,18 +159,112 @@ public sealed partial class AzureBlobDurableTaskBackend
                 return;
             }
 
-            // T01 & U11: Retry any still-undelivered outbox messages on active instances through their serialized loop.
-            foreach (KeyValuePair<string, ActiveInstanceState> activePair in this.activeInstances.ToArray())
+            // O(failing/pending): retry only instances/entities tracked in pending outbox sets instead of copying all cached entries!
+            DateTimeOffset loopNow = this.UtcNow();
+            foreach (string instanceId in this.instancesWithPendingOutboxRetry.Keys)
             {
                 if (stoppingToken.IsCancellationRequested)
                 {
                     return;
                 }
 
-                ActiveInstanceState activeState = activePair.Value;
-                if (!activeState.IsFenced && !activeState.UndeliveredOutbox.IsEmpty)
+                if (!this.activeInstances.TryGetValue(instanceId, out ActiveInstanceState? activeState) || activeState.IsFenced)
+                {
+                    this.instancesWithPendingOutboxRetry.TryRemove(instanceId, out _);
+                    continue;
+                }
+
+                if (!activeState.UndeliveredOutbox.IsEmpty)
                 {
                     this.TriggerOutboxDeliveryLoop(activeState);
+                }
+                else if (activeState.OutboxAckPendingSinceUtc is { } pendingSince
+                    && loopNow - pendingSince >= EntityOutboxIdleDebounce)
+                {
+                    // C1(b): Flush idle entity-targeted outbox acknowledgements so long-sleeping orchestrations do not replay stale signals.
+                    _ = this.FlushIdleOrchestrationOutboxAcksAsync(activeState, stoppingToken);
+                }
+                else if (activeState.OutboxAckPendingSinceUtc is null)
+                {
+                    this.instancesWithPendingOutboxRetry.TryRemove(instanceId, out _);
+                }
+            }
+
+            foreach (EntityInstanceId entityId in this.entitiesWithPendingOutboxRetry.Keys)
+            {
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (!this.activeEntities.TryGetValue(entityId, out ActiveEntityState? entityState) || entityState.IsFenced)
+                {
+                    this.entitiesWithPendingOutboxRetry.TryRemove(entityId, out _);
+                    continue;
+                }
+
+                if (!entityState.UndeliveredOutbox.IsEmpty)
+                {
+                    this.TriggerEntityOutboxDeliveryLoop(entityState);
+                }
+                else if (entityState.OutboxIdleClearDueUtc is { } clearDue && loopNow >= clearDue)
+                {
+                    _ = this.CompactDeliveredEntityOutboxIfIdleAsync(entityState, stoppingToken);
+                }
+                else if (entityState.OutboxIdleClearDueUtc is null)
+                {
+                    this.entitiesWithPendingOutboxRetry.TryRemove(entityId, out _);
+                }
+            }
+
+            if (!this.pendingEntityRecoveryRetries.IsEmpty)
+            {
+                foreach (KeyValuePair<EntityInstanceId, RecoveryRetryEntry> pair in this.pendingEntityRecoveryRetries.ToArray())
+                {
+                    if (stoppingToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (pair.Value.NextAttemptAt > loopNow)
+                    {
+                        continue;
+                    }
+
+                    int entityPartId = BlobNaming.GetPartitionId(pair.Key.ToString(), this.options.PartitionCount);
+                    if (!this.TryGetOwnedReadyPartition(entityPartId, out OwnedPartitionState entityPart))
+                    {
+                        this.pendingEntityRecoveryRetries.TryRemove(pair.Key, out _);
+                        continue;
+                    }
+
+                    try
+                    {
+                        await this.RecoverSingleEntityInPartitionAsync(entityPart, pair.Key, stoppingToken)
+                            .ConfigureAwait(false);
+                        this.pendingEntityRecoveryRetries.TryRemove(pair.Key, out _);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        bool isPermanentFormatError = ex is InvalidDataException or System.Text.Json.JsonException;
+                        if (isPermanentFormatError && pair.Value.ConsecutiveErrors + 1 >= MaxPermanentRecoveryErrors)
+                        {
+                            this.pendingEntityRecoveryRetries.TryRemove(pair.Key, out _);
+                            this.logger.LogError(
+                                ex,
+                                "Stopping recovery retries for corrupt entity '{EntityId}' after {Count} consecutive format errors.",
+                                pair.Key,
+                                MaxPermanentRecoveryErrors);
+                        }
+                        else
+                        {
+                            this.ScheduleEntityRecoveryRetry(pair.Key, isErrorFailure: true);
+                        }
+                    }
                 }
             }
 
@@ -628,6 +789,8 @@ public sealed partial class AzureBlobDurableTaskBackend
         };
         state.History.AddRange(reconstructed.CommittedEvents);
         state.CommittedHistoryCount = reconstructed.CommittedEvents.Count;
+        state.NextOutboxSequence = Math.Max(1, reconstructed.MaxSenderSequence + 1);
+        state.LastOutboxTimestampUtc = reconstructed.MaxOutboxTimestampUtc;
         foreach (string childId in reconstructed.ChildInstanceIds)
         {
             state.ChildInstanceIds.Add(childId);
@@ -908,9 +1071,13 @@ public sealed partial class AzureBlobDurableTaskBackend
         Dictionary<int, SubOrchestrationInstanceCreatedEvent> openSubs = [];
         HashSet<string> childInstanceIds = new(StringComparer.Ordinal);
         Dictionary<int, string> openSubStartMessageIds = [];
+        Dictionary<string, string> openEntityCallMessageIds = new(StringComparer.Ordinal);
+        Dictionary<string, string> openEntityLockMessageIds = new(StringComparer.Ordinal);
         Dictionary<string, OutboxMessageRecord> unacknowledgedOutbox = new(StringComparer.Ordinal);
         HashSet<string> acknowledgedOutboxIds = new(StringComparer.Ordinal);
         HashSet<string> processedMessageIds = new(StringComparer.Ordinal);
+        long maxSenderSequence = 0;
+        DateTimeOffset maxOutboxTimestamp = default;
 
         foreach (HistoryLogBatch batch in batches)
         {
@@ -950,10 +1117,29 @@ public sealed partial class AzureBlobDurableTaskBackend
             {
                 foreach (OutboxMessageRecord msg in batch.OutboxMessages)
                 {
+                    if (msg.SenderSequence > maxSenderSequence)
+                    {
+                        maxSenderSequence = msg.SenderSequence;
+                    }
+
+                    DateTimeOffset msgTs = msg.Event?.Timestamp ?? msg.StartEvent?.Timestamp ?? default;
+                    if (msgTs > maxOutboxTimestamp)
+                    {
+                        maxOutboxTimestamp = msgTs;
+                    }
+
                     unacknowledgedOutbox[msg.MessageId] = msg;
                     if (msg.Kind == MessageKinds.StartOrchestration && msg.StartEvent?.ParentInstance is { } pInfo)
                     {
                         openSubStartMessageIds[pInfo.TaskScheduledId] = msg.MessageId;
+                    }
+                    else if (msg.Kind == MessageKinds.EntityCall && msg.Event is EntityOperationCalledEvent callEv)
+                    {
+                        openEntityCallMessageIds[callEv.RequestId] = msg.MessageId;
+                    }
+                    else if (msg.Kind == MessageKinds.EntityLockRequest && msg.Event is EntityLockRequestedEvent lockEv)
+                    {
+                        openEntityLockMessageIds[lockEv.CriticalSectionId] = msg.MessageId;
                     }
                 }
             }
@@ -961,6 +1147,11 @@ public sealed partial class AzureBlobDurableTaskBackend
             foreach (HistoryEvent ev in batch.Events)
             {
                 committed.Add(ev);
+                if (ev.Timestamp > maxOutboxTimestamp)
+                {
+                    maxOutboxTimestamp = ev.Timestamp;
+                }
+
                 switch (ev)
                 {
                     case ExecutionStartedEvent s:
@@ -1010,6 +1201,27 @@ public sealed partial class AzureBlobDurableTaskBackend
                         }
 
                         break;
+                    case EntityOperationCompletedEvent entityCompleted:
+                        if (openEntityCallMessageIds.Remove(entityCompleted.RequestId, out string? doneCallMsgId))
+                        {
+                            unacknowledgedOutbox.Remove(doneCallMsgId);
+                        }
+
+                        break;
+                    case EntityOperationFailedEvent entityFailed:
+                        if (openEntityCallMessageIds.Remove(entityFailed.RequestId, out string? failedCallMsgId))
+                        {
+                            unacknowledgedOutbox.Remove(failedCallMsgId);
+                        }
+
+                        break;
+                    case EntityLockGrantedEvent lockGranted:
+                        if (openEntityLockMessageIds.Remove(lockGranted.CriticalSectionId, out string? doneLockMsgId))
+                        {
+                            unacknowledgedOutbox.Remove(doneLockMsgId);
+                        }
+
+                        break;
                 }
             }
         }
@@ -1027,7 +1239,9 @@ public sealed partial class AzureBlobDurableTaskBackend
             ChildInstanceIds: childInstanceIds,
             OutboxMessagesToReplay: [.. unacknowledgedOutbox.Values],
             ProcessedMessageIds: processedMessageIds,
-            AcknowledgedOutboxMessageIds: acknowledgedOutboxIds);
+            AcknowledgedOutboxMessageIds: acknowledgedOutboxIds,
+            MaxSenderSequence: maxSenderSequence,
+            MaxOutboxTimestampUtc: maxOutboxTimestamp);
     }
 
     internal sealed record ReconstructedLogState(
@@ -1043,5 +1257,7 @@ public sealed partial class AzureBlobDurableTaskBackend
         IReadOnlySet<string> ChildInstanceIds,
         IReadOnlyList<OutboxMessageRecord> OutboxMessagesToReplay,
         IReadOnlySet<string> ProcessedMessageIds,
-        IReadOnlySet<string> AcknowledgedOutboxMessageIds);
+        IReadOnlySet<string> AcknowledgedOutboxMessageIds,
+        long MaxSenderSequence = 0,
+        DateTimeOffset MaxOutboxTimestampUtc = default);
 }

@@ -5,6 +5,8 @@ using System.Net.Sockets;
 using Azure.Storage.Blobs;
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
 using Microsoft.DurableTask.Client;
+using Microsoft.DurableTask.Client.Entities;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.Worker;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -399,6 +401,221 @@ public class AzuriteIntegrationTests
         finally
         {
             await DeleteContainerAsync(containerName);
+        }
+    }
+
+    [Fact]
+    public async Task Azurite_MultiWorker_EntitiesLockingAndFailover_ConservesBalanceAndCleansStorage()
+    {
+        if (!await IsAzuriteAvailableAsync())
+        {
+            return;
+        }
+
+        string containerName = NewTestContainerName();
+        try
+        {
+            // Arrange: Two independent workers against live Azurite sharing 4 partitions.
+            static void ConfigureTasks(DurableTaskRegistry tasks)
+            {
+                tasks.AddEntity<AzuriteAccountEntity>("Account");
+                tasks.AddOrchestratorFunc<AzuriteTransfer, bool>("AzTransfer", async (ctx, req) =>
+                {
+                    EntityInstanceId a = new("Account", req.From);
+                    EntityInstanceId b = new("Account", req.To);
+                    await using (await ctx.Entities.LockEntitiesAsync(b, a))
+                    {
+                        await ctx.Entities.CallEntityAsync<int>(a, "Add", -req.Amount);
+                        await ctx.Entities.CallEntityAsync<int>(b, "Add", req.Amount);
+                        return true;
+                    }
+                });
+            }
+
+            AzureBlobStorageOptions opts1 = new(AzuriteConnectionString, containerName)
+            {
+                WorkerId = "az-w1",
+                PartitionCount = 4,
+                PartitionRebalanceInterval = TimeSpan.FromSeconds(1),
+                InboxPollingInterval = TimeSpan.FromMilliseconds(30),
+                EntityDedupeRetention = TimeSpan.Zero,
+                IdleInstanceEvictionTimeout = TimeSpan.FromMilliseconds(50),
+            };
+            AzureBlobStorageOptions opts2 = new(AzuriteConnectionString, containerName)
+            {
+                WorkerId = "az-w2",
+                PartitionCount = 4,
+                PartitionRebalanceInterval = TimeSpan.FromSeconds(1),
+                InboxPollingInterval = TimeSpan.FromMilliseconds(30),
+                EntityDedupeRetention = TimeSpan.Zero,
+                IdleInstanceEvictionTimeout = TimeSpan.FromMilliseconds(50),
+            };
+
+            AzureOrchestrationBlobStore store1 = new(opts1);
+            AzureOrchestrationBlobStore store2 = new(opts2);
+
+            BlobTestHarness worker1 = await BlobTestHarness.StartAsync(
+                store1,
+                ConfigureTasks,
+                o =>
+                {
+                    o.ConnectionString = AzuriteConnectionString;
+                    o.ContainerName = containerName;
+                    o.WorkerId = "az-w1";
+                    o.PartitionCount = 4;
+                    o.PartitionRebalanceInterval = TimeSpan.FromSeconds(1);
+                    o.InboxPollingInterval = TimeSpan.FromMilliseconds(30);
+                });
+
+            await using BlobTestHarness worker2 = await BlobTestHarness.StartAsync(
+                store2,
+                ConfigureTasks,
+                o =>
+                {
+                    o.ConnectionString = AzuriteConnectionString;
+                    o.ContainerName = containerName;
+                    o.WorkerId = "az-w2";
+                    o.PartitionCount = 4;
+                    o.PartitionRebalanceInterval = TimeSpan.FromSeconds(1);
+                    o.InboxPollingInterval = TimeSpan.FromMilliseconds(30);
+                    o.EntityDedupeRetention = TimeSpan.Zero;
+                    o.IdleInstanceEvictionTimeout = TimeSpan.FromMilliseconds(50);
+                });
+
+            string[] keys = ["a1", "a2", "a3", "a4"];
+            foreach (string k in keys)
+            {
+                await worker2.Client.Entities.SignalEntityAsync(new EntityInstanceId("Account", k), "Add", 500);
+            }
+
+            DateTime seedDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < seedDeadline)
+            {
+                bool allSeeded = true;
+                foreach (string k in keys)
+                {
+                    EntityMetadata<int>? m = await worker2.Client.Entities.GetEntityAsync<int>(new EntityInstanceId("Account", k));
+                    if (m is not { IncludesState: true, State: 500 })
+                    {
+                        allSeeded = false;
+                        break;
+                    }
+                }
+
+                if (allSeeded)
+                {
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            // Act: Run 10 concurrent multi-entity locked transfers across both workers, gracefully stop worker1 mid-run!
+            List<string> ids = [];
+            for (int i = 0; i < 10; i++)
+            {
+                string id = await worker2.Client.ScheduleNewOrchestrationInstanceAsync(
+                    "AzTransfer",
+                    new AzuriteTransfer(keys[i % 4], keys[(i + 1) % 4], 20));
+                ids.Add(id);
+            }
+
+            await Task.Delay(100);
+            await worker1.StopGracefullyAsync();
+            await worker1.DisposeAsync();
+
+            OrchestrationMetadata[] results = await Task.WhenAll(
+                ids.Select(id => worker2.Client.WaitForInstanceCompletionAsync(id, getInputsAndOutputs: true)))
+                .WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert: All transfers completed, total balance conserved at 2,000, and range-download/If-Match worked on Azurite!
+            Assert.All(results, r => Assert.Equal(OrchestrationRuntimeStatus.Completed, r.RuntimeStatus));
+
+            DateTime unlockDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < unlockDeadline)
+            {
+                bool anyLocked = false;
+                foreach (string k in keys)
+                {
+                    EntityMetadata? m = await worker2.Client.Entities.GetEntityAsync(new EntityInstanceId("Account", k), includeState: false);
+                    if (m?.LockedBy is not null)
+                    {
+                        anyLocked = true;
+                        break;
+                    }
+                }
+
+                if (!anyLocked)
+                {
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            int total = 0;
+            foreach (string k in keys)
+            {
+                EntityMetadata<int>? m = await worker2.Client.Entities.GetEntityAsync<int>(new EntityInstanceId("Account", k));
+                Assert.NotNull(m);
+                Assert.Null(m!.LockedBy);
+                total += m.State;
+            }
+
+            Assert.Equal(2000, total);
+
+            // Also verify query + scheduled signal + delete + CleanEntityStorageAsync against live Azurite.
+            EntityInstanceId tempId = new("Account", "temp-delete");
+            await worker2.Client.Entities.SignalEntityAsync(
+                tempId,
+                "Add",
+                7,
+                new SignalEntityOptions { SignalTime = DateTimeOffset.UtcNow.AddMilliseconds(300) });
+
+            DateTime schedDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < schedDeadline)
+            {
+                EntityMetadata<int>? m = await worker2.Client.Entities.GetEntityAsync<int>(tempId);
+                if (m is { IncludesState: true, State: 7 })
+                {
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            Assert.Equal(7, (await worker2.Client.Entities.GetEntityAsync<int>(tempId))?.State);
+            await worker2.Client.Entities.SignalEntityAsync(tempId, "Delete");
+
+            DateTime delDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (DateTime.UtcNow < delDeadline)
+            {
+                if (await worker2.Client.Entities.GetEntityAsync(tempId) is null)
+                {
+                    break;
+                }
+
+                await Task.Delay(50);
+            }
+
+            await Task.Delay(250);
+            CleanEntityStorageResult cleaned = await worker2.Client.Entities.CleanEntityStorageAsync();
+            Assert.True(cleaned.EmptyEntitiesRemoved >= 1);
+        }
+        finally
+        {
+            await DeleteContainerAsync(containerName);
+        }
+    }
+
+    sealed record AzuriteTransfer(string From, string To, int Amount);
+
+    sealed class AzuriteAccountEntity : TaskEntity<int>
+    {
+        public int Add(int delta)
+        {
+            this.State += delta;
+            return this.State;
         }
     }
 }

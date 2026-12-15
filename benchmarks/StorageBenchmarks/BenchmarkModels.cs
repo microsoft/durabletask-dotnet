@@ -20,7 +20,8 @@ internal sealed record BenchmarkOptions(
     bool DtfxExtendedSessions,
     int DtfxMaxQueuePollingMs,
     int DtfxStatusPollMs,
-    string? OutputJsonPath);
+    string? OutputJsonPath,
+    bool EnableLocalFastPathOutbox = true);
 
 internal sealed record TrafficBucket(
     string Service,

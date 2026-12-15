@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using Microsoft.DurableTask.AzureBlobStorage.Serialization;
 using Microsoft.DurableTask.AzureBlobStorage.Storage;
+using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.History;
 using Microsoft.Extensions.Logging;
 
@@ -323,6 +324,17 @@ public sealed partial class AzureBlobDurableTaskBackend
         int remainder = this.options.PartitionCount % workerCount;
         int myTargetQuota = myRank >= 0 && myRank < remainder ? baseQuota + 1 : baseQuota;
 
+        // Zero-th: release any locally expired partition leases (e.g., after a process pause or clock jump)
+        // so they can be cleanly re-acquired at a fresh epoch below.
+        DateTimeOffset rebalanceNow = this.UtcNow();
+        foreach (KeyValuePair<int, OwnedPartitionState> ownedPair in this.ownedPartitions.ToArray())
+        {
+            if (ownedPair.Value.IsFenced || rebalanceNow >= ownedPair.Value.LeaseExpiresAtUtc)
+            {
+                await this.ReleaseOwnedPartitionAsync(ownedPair.Key, releaseLeaseInStorage: false).ConfigureAwait(false);
+            }
+        }
+
         // First: release excess partitions if another active worker needs work.
         if (workerCount > 1 && this.ownedPartitions.Count > myTargetQuota)
         {
@@ -425,6 +437,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             partitionState.MarkReady();
             this.WakeInboxPoller();
+            this.WakeEntityTimerPoller();
             if (partitionId == 0)
             {
                 this.NotifyPartition0Acquired();
@@ -536,7 +549,26 @@ public sealed partial class AzureBlobDurableTaskBackend
             if (pair.Value.PartitionId == partitionId
                 && this.activeInstances.TryRemove(pair.Key, out ActiveInstanceState? state))
             {
+                this.instancesWithPendingOutboxRetry.TryRemove(pair.Key, out _);
                 fenceTasks.Add(StopLocalInstanceAsync(state));
+            }
+        }
+
+        foreach (KeyValuePair<EntityInstanceId, ActiveEntityState> pair in this.activeEntities.ToArray())
+        {
+            if (pair.Value.PartitionId == partitionId
+                && this.activeEntities.TryRemove(pair.Key, out ActiveEntityState? entityState))
+            {
+                this.entitiesWithPendingOutboxRetry.TryRemove(pair.Key, out _);
+                fenceTasks.Add(StopLocalEntityAsync(entityState));
+            }
+        }
+
+        foreach (KeyValuePair<string, string> tracked in this.localUploadedInboxBlobTargets.ToArray())
+        {
+            if (BlobNaming.GetPartitionId(tracked.Value, this.options.PartitionCount) == partitionId)
+            {
+                this.UntrackLocalUploadedInboxBlob(tracked.Key);
             }
         }
 
@@ -792,6 +824,13 @@ public sealed partial class AzureBlobDurableTaskBackend
             }
         }
 
+        if (string.IsNullOrEmpty(page.ContinuationToken))
+        {
+            // Global inbox page was not truncated: any locally-tracked inbox blobs absent from this listing are consumed!
+            HashSet<string> listedSet = new(page.Items.Select(static i => i.Name), StringComparer.Ordinal);
+            this.ClearMissingLocalUploadedInboxBlobs(listedSet);
+        }
+
         if (matchingBlobs.Count == 0)
         {
             return false;
@@ -807,7 +846,8 @@ public sealed partial class AzureBlobDurableTaskBackend
         {
             if (cancellationToken.IsCancellationRequested
                 || !this.TryGetOwnedReadyPartition(partId, out _)
-                || blockedPartitions.Contains(partId))
+                || blockedPartitions.Contains(partId)
+                || this.inFlightInboxBlobs.ContainsKey(blobName))
             {
                 continue;
             }
@@ -825,6 +865,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                     .ConfigureAwait(false);
                 if (download is null)
                 {
+                    this.UntrackLocalUploadedInboxBlob(blobName);
                     continue;
                 }
 
@@ -838,6 +879,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                         await this.store
                             .DeleteBlobIfExistsAsync(blobName, leaseId: null, expectedETag: download.ETag, cancellationToken)
                             .ConfigureAwait(false);
+                        this.UntrackLocalUploadedInboxBlob(blobName);
                         Interlocked.Increment(ref processedCount);
                     }
 
@@ -855,6 +897,15 @@ public sealed partial class AzureBlobDurableTaskBackend
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return Volatile.Read(ref processedCount) > 0;
+            }
+            catch (UnknownInboxMessageKindException ex)
+            {
+                // R7: Never delete unknown inbox message kinds during rolling upgrades; retain and back off!
+                blockedPartitions.Add(partId);
+                this.logger.LogWarning(
+                    ex,
+                    "Retaining inbox message '{BlobName}' with unrecognized kind (possible rolling upgrade).",
+                    blobName);
             }
             catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException)
             {
@@ -882,6 +933,7 @@ public sealed partial class AzureBlobDurableTaskBackend
                             await this.store
                                 .DeleteBlobIfExistsAsync(blobName, leaseId: null, expectedETag: downloadedETag, cancellationToken)
                                 .ConfigureAwait(false);
+                            this.UntrackLocalUploadedInboxBlob(blobName);
                         }
                         catch
                         {
@@ -903,54 +955,180 @@ public sealed partial class AzureBlobDurableTaskBackend
             return Volatile.Read(ref processedCount) > 0;
         }
 
-        await Parallel.ForEachAsync(
-            byInstance.Values,
-            new ParallelOptions
+        // H1: Separate entity targets (batched 1 PUT per entity, dispatched asynchronously off the poll loop so slow
+        // entity I/O never stalls unrelated partitions!) from orchestration targets.
+        List<List<(string BlobName, string BlobETag, int PartitionId, InboxMessagePayload Message)>> orchestrationGroups = [];
+        foreach (KeyValuePair<string, List<(string BlobName, string BlobETag, int PartitionId, InboxMessagePayload Message)>> pair in byInstance)
+        {
+            if (EntityInstanceId.IsEntityInstance(pair.Key))
             {
-                MaxDegreeOfParallelism = Math.Max(1, this.options.MaxConcurrentOrchestrations),
-                CancellationToken = cancellationToken,
-            },
-            async (instanceMessages, ct) =>
-            {
-                foreach ((string blobName, string blobETag, int partId, InboxMessagePayload message) in instanceMessages)
+                List<(string BlobName, string BlobETag, int PartitionId, InboxMessagePayload Message)> entityItems = pair.Value;
+                List<(string BlobName, string BlobETag, int PartitionId, InboxMessagePayload Message)> claimed = [];
+                foreach (var item in entityItems)
                 {
-                    if (ct.IsCancellationRequested || !this.TryGetOwnedReadyPartition(partId, out OwnedPartitionState partition))
+                    if (this.inFlightInboxBlobs.TryAdd(item.BlobName, 0))
                     {
-                        break;
-                    }
-
-                    try
-                    {
-                        bool shouldDelete = await this.ProcessInboxMessageAsync(partition, message, ct).ConfigureAwait(false);
-                        // T05: Revalidate partition ownership before deleting any inbox blob so an expired owner never drops work.
-                        if (shouldDelete && this.TryGetOwnedReadyPartition(partId, out _))
-                        {
-                            // Delete the inbox blob fenced by its ETag ONLY AFTER the target turn has durably committed.
-                            await this.store
-                                .DeleteBlobIfExistsAsync(blobName, leaseId: null, expectedETag: blobETag, ct)
-                                .ConfigureAwait(false);
-                            Interlocked.Increment(ref processedCount);
-                        }
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch (BlobLeaseFencedException)
-                    {
-                        // U11: Stop processing further messages for this instance to preserve strict FIFO command ordering.
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        // U11: Stop processing later messages for this instance (e.g., never run Resume ahead of failed Suspend).
-                        this.logger.LogWarning(ex, "Error processing inbox message '{BlobName}'; stopping instance batch for ordered retry.", blobName);
-                        break;
+                        claimed.Add(item);
                     }
                 }
-            }).ConfigureAwait(false);
+
+                if (claimed.Count > 0)
+                {
+                    // Do not increment synchronous processedCount here — the async batch has not deleted its inbox blobs
+                    // yet, so returning false lets RunInboxPollLoopAsync wait InboxPollingInterval instead of immediately
+                    // spinning on another ListBlobs call while these blobs are still inFlight!
+                    _ = Task.Run(() => this.ProcessEntityInboxBatchAsync(pair.Key, claimed, cancellationToken), CancellationToken.None);
+                }
+            }
+            else
+            {
+                orchestrationGroups.Add(pair.Value);
+            }
+        }
+
+        if (orchestrationGroups.Count > 0)
+        {
+            await Parallel.ForEachAsync(
+                orchestrationGroups,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, this.options.MaxConcurrentOrchestrations),
+                    CancellationToken = cancellationToken,
+                },
+                async (instanceMessages, ct) =>
+                {
+                    foreach ((string blobName, string blobETag, int partId, InboxMessagePayload message) in instanceMessages)
+                    {
+                        if (ct.IsCancellationRequested || !this.TryGetOwnedReadyPartition(partId, out OwnedPartitionState partition))
+                        {
+                            break;
+                        }
+
+                        try
+                        {
+                            bool shouldDelete = await this.ProcessInboxMessageAsync(partition, message, ct).ConfigureAwait(false);
+                            // T05: Revalidate partition ownership before deleting any inbox blob so an expired owner never drops work.
+                            if (shouldDelete && this.TryGetOwnedReadyPartition(partId, out _))
+                            {
+                                // Delete the inbox blob fenced by its ETag ONLY AFTER the target turn has durably committed.
+                                await this.store
+                                    .DeleteBlobIfExistsAsync(blobName, leaseId: null, expectedETag: blobETag, ct)
+                                    .ConfigureAwait(false);
+                                this.UntrackLocalUploadedInboxBlob(blobName);
+                                Interlocked.Increment(ref processedCount);
+                            }
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch (BlobLeaseFencedException)
+                        {
+                            // U11: Stop processing further messages for this instance to preserve strict FIFO command ordering.
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            // U11: Stop processing later messages for this instance (e.g., never run Resume ahead of failed Suspend).
+                            this.logger.LogWarning(ex, "Error processing inbox message '{BlobName}'; stopping instance batch for ordered retry.", blobName);
+                            break;
+                        }
+                    }
+                }).ConfigureAwait(false);
+        }
 
         return Volatile.Read(ref processedCount) > 0;
+    }
+
+    async Task ProcessEntityInboxBatchAsync(
+        string rawTargetEntityId,
+        List<(string BlobName, string BlobETag, int PartitionId, InboxMessagePayload Message)> items,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            EntityInstanceId entityId;
+            try
+            {
+                entityId = EntityInstanceId.FromString(rawTargetEntityId);
+                BlobNaming.ValidateEntityId(entityId);
+            }
+            catch (ArgumentException ex)
+            {
+                this.logger.LogWarning(ex, "Dropping inbox batch with invalid entity target ID '{TargetId}'.", rawTargetEntityId);
+                await Task.WhenAll(items.Select(x =>
+                    this.store.DeleteBlobIfExistsAsync(x.BlobName, leaseId: null, expectedETag: x.BlobETag, cancellationToken)))
+                    .ConfigureAwait(false);
+                foreach (var x in items)
+                {
+                    this.UntrackLocalUploadedInboxBlob(x.BlobName);
+                }
+
+                return;
+            }
+
+            int expectedPartition = BlobNaming.GetPartitionId(entityId.ToString(), this.options.PartitionCount);
+            if (!this.TryGetOwnedReadyPartition(expectedPartition, out OwnedPartitionState partition))
+            {
+                return;
+            }
+
+            List<InboxMessagePayload> payloads = new(items.Count);
+            foreach (var item in items)
+            {
+                if (item.PartitionId == expectedPartition)
+                {
+                    payloads.Add(item.Message);
+                }
+            }
+
+            if (payloads.Count > 0)
+            {
+                await this.DeliverEntityBatchToOwnedPartitionAsync(partition, entityId, payloads, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (this.TryGetOwnedReadyPartition(expectedPartition, out _))
+            {
+                await Parallel.ForEachAsync(
+                    items,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Min(16, items.Count),
+                        CancellationToken = cancellationToken,
+                    },
+                    async (item, ct) =>
+                    {
+                        try
+                        {
+                            await this.store
+                                .DeleteBlobIfExistsAsync(item.BlobName, leaseId: null, expectedETag: item.BlobETag, ct)
+                                .ConfigureAwait(false);
+                            this.UntrackLocalUploadedInboxBlob(item.BlobName);
+                        }
+                        catch (BlobLeaseFencedException)
+                        {
+                        }
+                    }).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (BlobLeaseFencedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            this.logger.LogWarning(ex, "Error processing batched inbox messages for entity '{EntityId}'; will retry.", rawTargetEntityId);
+        }
+        finally
+        {
+            foreach (var item in items)
+            {
+                this.inFlightInboxBlobs.TryRemove(item.BlobName, out _);
+            }
+        }
     }
 
     async Task<bool> ProcessInboxMessageAsync(
@@ -1052,10 +1230,12 @@ public sealed partial class AzureBlobDurableTaskBackend
             case MessageKinds.Suspend:
             case MessageKinds.Resume:
             case MessageKinds.SubOrchestrationCompletion:
+            case MessageKinds.EntityCallResponse:
+            case MessageKinds.EntityLockGranted:
                 if (message.Event is { } ev)
                 {
                     bool requireMetadataSync = message.Kind is MessageKinds.Terminate or MessageKinds.Suspend or MessageKinds.Resume;
-                    await this.DeliverMessageToOwnedPartitionInstanceAsync(
+                    return await this.DeliverMessageToOwnedPartitionInstanceAsync(
                         partition,
                         message.TargetInstanceId,
                         message.TargetExecutionId,
@@ -1063,7 +1243,8 @@ public sealed partial class AzureBlobDurableTaskBackend
                         message.MessageId,
                         requireMetadataSync,
                         message.Recursive,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        lockSetForStrayGrantBounce: message.LockSet).ConfigureAwait(false);
                 }
 
                 return true;
@@ -1146,6 +1327,53 @@ public sealed partial class AzureBlobDurableTaskBackend
             finally
             {
                 state.TurnGate.Release();
+            }
+        }
+
+        // Also evict idle cached entities (with no pending outbox, no active marker, and no in-flight batch).
+        foreach (KeyValuePair<EntityInstanceId, ActiveEntityState> pair in this.activeEntities.ToArray())
+        {
+            ActiveEntityState entityState = pair.Value;
+            if (entityState.IsFenced
+                || !entityState.IsLoaded
+                || !entityState.UndeliveredOutbox.IsEmpty
+                || entityState.CommittedOutboxCountOnDisk > 0
+                || entityState.ActiveBlobETag is not null
+                || entityState.LastActivityUtc > cutoff)
+            {
+                continue;
+            }
+
+            if (!entityState.EntityGate.Wait(0))
+            {
+                continue;
+            }
+
+            try
+            {
+                bool shouldEvictEntity;
+                lock (entityState.SyncRoot)
+                {
+                    shouldEvictEntity = !entityState.IsFenced
+                        && entityState.IsLoaded
+                        && entityState.ControlInbox.Count == 0
+                        && entityState.DataInbox.Count == 0
+                        && entityState.InFlightMessageWaiters.Count == 0
+                        && entityState.UndeliveredOutbox.IsEmpty
+                        && entityState.CommittedOutboxCountOnDisk == 0
+                        && entityState.ActiveBlobETag is null
+                        && entityState.LastActivityUtc <= cutoff;
+                }
+
+                if (shouldEvictEntity
+                    && this.activeEntities.TryRemove(new KeyValuePair<EntityInstanceId, ActiveEntityState>(pair.Key, entityState)))
+                {
+                    evicted++;
+                }
+            }
+            finally
+            {
+                entityState.EntityGate.Release();
             }
         }
 

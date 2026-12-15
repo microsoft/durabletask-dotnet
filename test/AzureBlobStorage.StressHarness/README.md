@@ -20,18 +20,23 @@ The harness verifies six invariants that short unit tests do not cover:
 
 ## Workload Scenarios
 
-Each concurrent driver loop runs a weighted mix of eight orchestration scenarios continuously:
+Each concurrent driver loop runs a weighted mix of thirteen scenarios continuously:
 
 | Scenario | Weight | Primary Backend Paths Tested |
 | --- | --- | --- |
-| `SequentialChain` | 25% | Pipelined checkpointing, turn coalescing, custom status updates, fast-path auto-purge |
-| `FanOutFanIn` | 20% | Concurrent activity completions (8–12 activities), single-writer append loop, larger history batches |
-| `SubOrchestrationTree` | 15% | Two-level sub-orchestrations, cross-partition durable outbox, `inbox/` delivery, child-to-parent completion dedupe |
-| `DurableTimerEviction` | 10% | `IdleInstanceEvictionTimeout` history eviction, in-memory timer retention, `.jsonl` history reload on wake-up |
-| `ExternalEventWorkflow` | 10% | Hot same-worker routing vs. cold-client `inbox/` routing, early-event buffering before Turn 1 |
+| `SequentialChain` | 16% | Pipelined checkpointing, turn coalescing, custom status updates, fast-path auto-purge |
+| `FanOutFanIn` | 14% | Concurrent activity completions (8–12 activities), single-writer append loop, larger history batches |
+| `SubOrchestrationTree` | 10% | Two-level sub-orchestrations, cross-partition durable outbox, `inbox/` delivery, child-to-parent completion dedupe |
+| `DurableTimerEviction` | 8% | `IdleInstanceEvictionTimeout` history eviction, in-memory timer retention, `.jsonl` history reload on wake-up |
+| `ExternalEventWorkflow` | 8% | Hot same-worker routing vs. cold-client `inbox/` routing, early-event buffering before Turn 1 |
 | `ContinueAsNewLoop` | 8% | 5 generations of `ContinueAsNew`, atomic append-blob reset (`If-Match`), active marker swap, `expiresat` stamped only on final terminal run |
 | `IntentionalFailure` / `TerminatedWorkflow` | 6% | Per-status TTL overrides (`FailedTimeToLive` and `TerminatedTimeToLive`), `TerminateInstanceAsync` |
 | `DeterministicIdReuse` | 6% | Immediate reuse of a completed instance ID while a stale delete is queued in memory, verifying ETag fencing (`If-Match` HTTP `412`) |
+| `EntityAccountTransfer` | 8% | Distributed multi-entity locking (`LockEntitiesAsync`), `CallEntityAsync`, local fast-path outbox, and net-zero balance conservation across failover |
+| `EntityCounterSignalAndCall` | 6% | Client `SignalEntityAsync`, orchestration entity signal and call, batched inbox drain, and entity snapshot persistence |
+| `EntityScheduledSignal` | 4% | Future-scheduled `SignalEntityOptions.SignalTime` via `timers/pNNN/` across worker restarts |
+| `EntityContentionBacklog` | 3% | Locked hot entity spilling concurrent non-owner signals into `backlog/pNNN/` Append Blob and draining FIFO after unlock |
+| `EntityDeleteAndClean` | 3% | Entity state deletion, `GetEntityAsync == null`, and concurrent `CleanEntityStorageAsync` under load |
 
 ## Preset Profiles
 
@@ -146,28 +151,29 @@ Exit codes:
 
 ## Appendix: Baseline Run Results
 
-The table below records baseline results from full default `backlog` and `endurance` runs on the `v2-experimental` branch (commit `9a0b654`).
+The table below records baseline runs on the `v2-experimental` branch: full default `backlog` and `endurance` runs (8 orchestration scenarios), plus a 15-minute mixed orchestration + Durable Entities soak (13 scenarios including distributed locking, Append Blob `backlog/` spill, `timers/` scheduled signals, and `CleanEntityStorageAsync`).
 
 - **Environment:** Standard Azure Blob Storage account (Blob Soft Delete disabled), Microsoft Entra ID authentication, Release build on a Windows .NET 10 host.
 
-| Metric | `backlog` (30m load + drain) | `endurance` (1h load + drain) |
-| --- | --- | --- |
-| Result | `PASS` | `PASS` |
-| Total wall time (drain time) | `47m10s` (`15m37s`) | `1h05m43s` (`5m09s`) |
-| Orchestrations succeeded / started | `7,166 / 7,166` (`0` errors) | `13,766 / 13,766` (`0` errors) |
-| Worker chaos restarts | `5` | `5` |
-| Peak `instances/` blobs | `4,737` (in-memory cap `250`) | `1,077` (in-memory cap `100,000`) |
-| Peak managed heap / working set | `59.4 MiB` / `173.8 MiB` | `22.4 MiB` / `129.0 MiB` |
-| Steady-state managed heap Δ | `+4.8 MiB` | `-0.7 MiB` |
-| Quiet latency p50 / p95 / p99 (fast scenarios) | `92.1` / `2,662.0` / `3,770.0 ms` (`n = 3,126`) | `97.6` / `3,359.3` / `4,381.4 ms` (`n = 647`) |
-| ActivePurge latency p50 / p95 / p99 (fast scenarios) | `91.1` / `2,090.6` / `3,507.6 ms` (`n = 2,897`) | `91.1` / `1,673.6` / `3,500.5 ms` (`n = 10,920`) |
-| Azure Storage HTTP total / deletes / lists | `193,088` / `27,215` / `10,785` | `356,130` / `53,550` / `18,189` |
-| HTTP `412` / `429` / `503` / other `5xx` | `181` / `0` / `0` / `0` | `1,629` / `0` / `0` / `0` |
-| Post-drain blobs (`active/` / `inbox/` / `instances/`) | `0` / `0` / `0` | `0` / `0` / `0` |
+| Metric | `backlog` (30m load + drain) | `endurance` (1h load + drain) | `entities + orchestrations` (15m load + drain) |
+| --- | --- | --- | --- |
+| Result | `PASS` | `PASS` | `PASS` |
+| Total wall time (drain time) | `47m10s` (`15m37s`) | `1h05m43s` (`5m09s`) | `17m48s` (`2m16s`) |
+| Scenarios succeeded / started | `7,166 / 7,166` (`0` errors) | `13,766 / 13,766` (`0` errors) | `3,372 / 3,372` (`0` errors) |
+| Worker chaos restarts | `5` | `5` | `4` |
+| Peak `instances/` blobs | `4,737` (in-memory cap `250`) | `1,077` (in-memory cap `100,000`) | `606` (in-memory cap `100,000`) |
+| Peak managed heap / working set | `59.4 MiB` / `173.8 MiB` | `22.4 MiB` / `129.0 MiB` | `19.8 MiB` / `133.1 MiB` |
+| Steady-state managed heap Δ | `+4.8 MiB` | `-0.7 MiB` | `+1.3 MiB` |
+| Quiet latency p50 / p95 / p99 (fast scenarios) | `92.1` / `2,662.0` / `3,770.0 ms` (`n = 3,126`) | `97.6` / `3,359.3` / `4,381.4 ms` (`n = 647`) | `291.8` / `3,300.8` / `7,201.5 ms` (`n = 388`) |
+| ActivePurge latency p50 / p95 / p99 (fast scenarios) | `91.1` / `2,090.6` / `3,507.6 ms` (`n = 2,897`) | `91.1` / `1,673.6` / `3,500.5 ms` (`n = 10,920`) | `181.7` / `4,572.7` / `9,881.8 ms` (`n = 2,280`) |
+| Azure Storage HTTP total / deletes / lists | `193,088` / `27,215` / `10,785` | `356,130` / `53,550` / `18,189` | `120,718` / `16,599` / `10,947` |
+| HTTP `412` / `429` / `503` / other `5xx` | `181` / `0` / `0` / `0` | `1,629` / `0` / `0` / `0` | `391` / `0` / `0` / `0` |
+| Post-drain blobs (`active/` / `inbox/` / `backlog/` / `timers/` / `instances/`) | `0` / `0` / — / — / `0` | `0` / `0` / — / — / `0` | `0` / `0` / `0` / `0` / `0` |
 
 ### Key Observations
 
 - **Foreground latency stability:** Median latency stayed flat during active deletion and Partition 0 sweeps (`92.1 ms` → `91.1 ms` in `backlog`; `97.6 ms` → `91.1 ms` in `endurance`), with zero HTTP `429` or `503` throttling responses.
 - **Spillover and crash recovery:** The `backlog` run spilled thousands of completions above the `250`-item in-memory queue cap, and the Partition 0 fallback sweep drained all `4,737` peak `instances/` blobs to `0` after load stopped.
-- **Defect caught during initial run:** An initial `endurance` run exposed a race during `DeterministicIdReuse` + worker failover where a non-owning worker could delete the partition owner's live `active/pNNN/<id>/<execId>` marker. After fixing active-marker ETag fencing in `AzureBlobDurableTaskBackend.Management.cs`, both full runs completed with zero errors and zero leftover blobs.
+- **Entities and distributed locking under chaos failover:** Across `264` `EntityAccountTransfer`, `198` `EntityCounterSignalAndCall`, `132` `EntityScheduledSignal`, `99` `EntityContentionBacklog`, and `99` `EntityDeleteAndClean` iterations with 4 worker restarts across all 3 workers, net account balances conserved at `0`, hot-entity backlog drain totals matched exact counts, final `CleanEntityStorageAsync` reported `0` orphaned locks, and all `active/`, `inbox/`, `backlog/`, `timers/`, and `instances/` prefixes drained to `0`.
+- **Defect caught during initial run:** An initial `endurance` run exposed a race during `DeterministicIdReuse` + worker failover where a non-owning worker could delete the partition owner's live `active/pNNN/<id>/<execId>` marker. After fixing active-marker ETag fencing in `AzureBlobDurableTaskBackend.Management.cs`, all runs completed with zero errors and zero leftover blobs.
 

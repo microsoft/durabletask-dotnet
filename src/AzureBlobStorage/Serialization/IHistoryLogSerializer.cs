@@ -51,7 +51,33 @@ public sealed record OutboxMessageRecord(
     string? TargetExecutionId = null,
     HistoryEvent? Event = null,
     ExecutionStartedEvent? StartEvent = null,
-    bool Recursive = false);
+    bool Recursive = false)
+{
+    /// <summary>
+    /// Gets the optional stable sender identity key for monotonic per-sender deduplication.
+    /// </summary>
+    public string? SenderKey { get; init; }
+
+    /// <summary>
+    /// Gets the optional monotonically increasing per-sender sequence number (greater than 0 when set).
+    /// </summary>
+    public long SenderSequence { get; init; }
+
+    /// <summary>
+    /// Gets the optional entity lock set associated with a lock grant (used to bounce stray grants).
+    /// </summary>
+    public IReadOnlyList<string>? LockSet { get; init; }
+
+    /// <summary>
+    /// Gets the optional deduplication statuses for entity-started orchestrations.
+    /// </summary>
+    public IReadOnlyList<OrchestrationRuntimeStatus>? DedupeStatuses { get; init; }
+
+    /// <summary>
+    /// Gets the optional partition epoch under which this outbox message was committed.
+    /// </summary>
+    public long SourceEpoch { get; init; }
+}
 
 /// <summary>
 /// Serializes and deserializes <see cref="HistoryLogBatch"/> frames stored in per-instance Azure Append Blobs.

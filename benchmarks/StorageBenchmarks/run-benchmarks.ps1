@@ -14,6 +14,9 @@ param(
     [int]$Iterations = 5,
     [int]$HelloCitiesInstances = 1000,
     [int]$FanOutInstances = 1000,
+    [int]$EntitySignalsInstances = 1000,
+    [int]$EntityCallsInstances = 500,
+    [int]$EntityLockedTransfersInstances = 250,
     [int]$FanOutCount = 10,
     [int]$WarmupInstances = 50,
     [int]$MaxInFlight = 64,
@@ -230,7 +233,14 @@ try {
     $logAudits = [System.Collections.Generic.List[object]]::new()
 
     foreach ($scenario in $Scenarios) {
-        $instances = if ($scenario -eq "hello-cities") { $HelloCitiesInstances } else { $FanOutInstances }
+        $instances = switch ($scenario) {
+            "hello-cities"            { $HelloCitiesInstances }
+            "fan-out"                 { $FanOutInstances }
+            "entity-signals"          { $EntitySignalsInstances }
+            "entity-calls"            { $EntityCallsInstances }
+            "entity-locked-transfers" { $EntityLockedTransfersInstances }
+            default                   { $FanOutInstances }
+        }
         Write-Host ""
         Write-Host "=== Scenario: $scenario (instances=$instances, fanOut=$FanOutCount, iterations=$Iterations) ===" -ForegroundColor Yellow
 
@@ -347,7 +357,7 @@ try {
     # Build summary aggregates (median + min/max range) per scenario and provider.
     $summary = [System.Collections.Generic.List[object]]::new()
     foreach ($scenario in $Scenarios) {
-        foreach ($providerName in @("azure-blob-v2", "dtfx-azurestorage")) {
+        foreach ($providerName in @("azure-blob-v2", "azure-blob-v2-inbox", "dtfx-azurestorage")) {
             $runs = @($allRuns | Where-Object { $_.scenario -eq $scenario -and $_.provider -eq $providerName })
             if ($runs.Count -eq 0) { continue }
 

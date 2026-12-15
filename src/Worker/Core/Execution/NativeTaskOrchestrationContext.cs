@@ -797,7 +797,8 @@ sealed partial class NativeTaskOrchestrationContext : TaskOrchestrationContext
         string operationName,
         string requestId,
         string? serializedInput,
-        DateTimeOffset? scheduledTime)
+        DateTimeOffset? scheduledTime,
+        string? criticalSectionId = null)
     {
         int id = this.idCounter++;
         this.orchestratorActionsMap[id] = new SendEntityOperationCallAction(
@@ -808,7 +809,10 @@ sealed partial class NativeTaskOrchestrationContext : TaskOrchestrationContext
             this.InstanceId,
             this.OrchestrationInstance.ExecutionId,
             serializedInput,
-            scheduledTime);
+            scheduledTime)
+        {
+            CriticalSectionId = criticalSectionId,
+        };
     }
 
     void EmitEntityLockRequest(string criticalSectionId, IReadOnlyList<EntityInstanceId> lockSet)
@@ -819,7 +823,10 @@ sealed partial class NativeTaskOrchestrationContext : TaskOrchestrationContext
             criticalSectionId,
             lockSet,
             Position: 0,
-            this.InstanceId);
+            this.InstanceId)
+        {
+            ParentExecutionId = this.OrchestrationInstance.ExecutionId,
+        };
     }
 
     void EmitEntityUnlock(string criticalSectionId, EntityInstanceId targetEntity)
@@ -829,7 +836,10 @@ sealed partial class NativeTaskOrchestrationContext : TaskOrchestrationContext
             id,
             criticalSectionId,
             targetEntity,
-            this.InstanceId);
+            this.InstanceId)
+        {
+            ParentExecutionId = this.OrchestrationInstance.ExecutionId,
+        };
     }
 
     NativeTaskOrchestrationEntityFeature EnsureEntityFeature()

@@ -8,7 +8,7 @@ On local Docker benchmarks against Azurite (1,000 instances per run, 5 **interle
 
 - **Hello Cities (5 sequential activities)**: `AzureBlobStorage` is **5.8× faster** (`139.9` vs. `24.1` orch/s), has **5.0× lower p50 latency** and **5.2× lower p99 latency**, uses **5.8× less CPU**, uses **28% less peak memory**, sends **11.4× fewer HTTP requests** (`6.04` vs. `68.93` per orchestration), and costs **slightly less on Standard GPv2 Hot LRS** (`$0.205` vs. `$0.208` per 10,000 orchestrations) because pipelined checkpointing coalesces fast sequential turns into ~2 `AppendBlock` calls.
 - **Fan-Out 10× (10 concurrent activities)**: `AzureBlobStorage` is **15.3× faster** (`139.3` vs. `9.1` orch/s), has **16.3× lower p50 latency** and **10.9× lower p99 latency**, uses **7.1× less CPU**, uses **24% less peak memory**, sends **12.6× fewer HTTP requests** (`6.04` vs. `75.97` per orchestration), and is **17% cheaper** on GPv2 transactions (`$0.205` vs. `$0.246` per 10,000 orchestrations).
-- **Fan-Out 100× (100 concurrent activities)**: `AzureBlobStorage` (median of 3 runs saved in `results/beskar-fanout-100x/results.json`) stays flat at **6.0 HTTP requests per orchestration** (`133.6` orch/s, `13,355` activities/s, `$0.202` per 10,000 orchestrations).
+- **Fan-Out 100× (100 concurrent activities)**: `AzureBlobStorage` (median of 3 interleaved runs, 100 instances × 100 activities) stays flat at **6.1 HTTP requests per orchestration** (`131.9` vs. `0.08` orch/s, `13,189` vs. `7.9` activities/s, **152× less CPU**, **73% less RAM**, **265× fewer HTTP calls**, and **17.2× cheaper** on GPv2 transactions: **`$0.210`** vs. **`$3.607`** per 10,000 orchestrations).
 
 > For Durable Entities and distributed entity locking results, see [Durable Entities and Locking Benchmarks](#durable-entities-and-locking-benchmarks) below.
 
@@ -66,20 +66,27 @@ All numbers below show the **median** across 5 alternating runs (`blob`, `dtfx`,
 | Est. cost / 10,000 orch (GPv2 Hot LRS) | **$0.205** ($0.204–$0.205) | $0.246 ($0.236–$0.252) | **17% cheaper** |
 | Est. cost / 1,000,000 orch (GPv2 Hot LRS) | **$20.50** | $24.59 | **17% cheaper** |
 
-### Fan-Out Scaling Check (100 concurrent activities)
+### Scenario 3: Fan-Out Scaling Check (100 concurrent activities)
 
-To show how `AzureBlobStorage` scales at the top of the 10–100 fan-out range, we measured **100 instances × 100 concurrent activities** (10,000 total activities, 3-run median saved in `benchmarks/StorageBenchmarks/results/beskar-fanout-100x/results.json`):
+100 orchestration instances per run (10,000 concurrent activity executions per run), 3 interleaved alternating runs (`blob`, `dtfx`, `dtfx`, `blob`, ...), 64 max in-flight instances, 4 partitions on both backends (`0` failed instances, `0` validation errors).
 
-| Metric | `AzureBlobStorage` (v2) |
-| --- | ---: |
-| Throughput (orch/s) | **133.6** (130.2–136.0; 13,355 act/s) |
-| Latency — p50 | **383 ms** (365–387) |
-| CPU (total / 100 orch) | **0.81 s** (8.1 ms/orch) |
-| Peak Working Set (RSS) | **104.9 MiB** |
-| HTTP requests / orch | **6.0** (602 total) |
-| Est. cost / 10,000 orch (GPv2 Hot LRS) | **$0.202** |
+| Metric | `AzureBlobStorage` (v2) | DTFx `AzureStorage` (v2.9.1) | Difference |
+| --- | ---: | ---: | --- |
+| Throughput (orch/s) | **131.9** (122.6–132.7) | 0.08 (0.08–0.09) | **>1,600× faster** |
+| Throughput (activities/s) | **13,189.0** (12,261–13,270) | 7.9 (7.7–9.4) | **>1,600× faster** |
+| Elapsed time (100 orch) | **0.76 s** | 1,260.6 s (~21 min) | **>1,600× faster** |
+| Latency — p50 | **225 ms** (219–226) | 738,792 ms (621,892–755,457) | **>3,200× lower** |
+| Latency — p95 | **739 ms** (729–791) | 1,071,389 ms (872,168–1,095,374) | **>1,400× lower** |
+| CPU (total / 100 orch) | **0.73 s** (0.72–0.77) | 111.02 s (93.49–116.90) | **152× less CPU** |
+| CPU (ms / orch) | **7.3 ms** | 1,110.2 ms | **152× less CPU** |
+| Peak Working Set (RSS) | **95.3 MiB** (94.5–96.0) | 351.1 MiB (344.3–378.8) | **73% less RAM** |
+| Peak Managed Heap | **14.8 MiB** | 207.9 MiB | **93% less heap** |
+| HTTP requests / orch | **6.11** (611 / run) | 1,619.65 (161,965 / run) | **265× fewer calls** |
+| Billable storage ops / 100 orch | **511** | 196,871 | **385× fewer ops** |
+| Est. cost / 10,000 orch (GPv2 Hot LRS) | **$0.210** ($0.209–$0.210) | $3.607 ($3.426–$3.686) | **17.2× cheaper (-94%)** |
+| Est. cost / 1,000,000 orch (GPv2 Hot LRS) | **$20.95** | $360.74 | **17.2× cheaper (-94%)** |
 
-> `AzureBlobStorage` stays flat at **6.0 HTTP requests per orchestration** (`$0.202 / 10K`) from 10 to 100 concurrent activities because all fan-out completions coalesce into one `AppendBlock`. DTFx 100-way runs are omitted from this table because no raw 100-way DTFx JSON artifact is checked into `results/`; run `-Providers dtfx -Scenarios fan-out -FanOutInstances 100 -FanOutCount 100` to measure DTFx locally.
+> `AzureBlobStorage` stays flat at **~6.1 HTTP requests per orchestration** (`$0.210 / 10K`) from 10 to 100 concurrent activities because all 100 fan-out completions coalesce into ~2 `AppendBlock` calls. DTFx dispatches all 10,000 activities individually through Azure Storage Queues (`20,100` `PutMessage`, `20,100` `DeleteMessage`, `36,119` `GetMessages`, plus `6,897` `$batch` Table writes and `55,161` `QueryEntities` calls), saturating `azurite-queue` at 100% CPU for ~21 minutes. Even excluding client status polling (`~$0.20 / 10K`), DTFx's queue traffic alone exceeds `$3.00 / 10K` at 100-way fan-out.
 
 ---
 

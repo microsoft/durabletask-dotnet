@@ -543,6 +543,35 @@ public class EntityTests
     }
 
     [Fact]
+    public async Task ScheduledSignalPoller_UsesSingleWorkerLevelListBlobsRegardlessOfPartitionCount()
+    {
+        // Arrange: 16 partitions owned by one worker -> idle DrainDueEntityTimersOnceAsync must issue
+        // exactly 1 ListBlobs("timers/") call, NOT 16 per-partition calls!
+        InMemoryOrchestrationBlobStore store = new();
+        await using BlobTestHarness harness = await BlobTestHarness.StartAsync(
+            store,
+            tasks => tasks.AddEntity<CounterEntity>("Counter"),
+            configureOptions: opts =>
+            {
+                opts.PartitionCount = 16;
+                opts.PartitionRebalanceInterval = TimeSpan.FromMinutes(10);
+                opts.MaxInboxPollingInterval = TimeSpan.FromMinutes(10);
+            });
+
+        // Wait briefly for initial startup polls to settle, then reset counters.
+        await Task.Delay(50);
+        store.ResetCounters();
+
+        // Act
+        (bool firedAny, TimeSpan? nextDue) = await harness.Backend.DrainDueEntityTimersOnceAsync(CancellationToken.None);
+
+        // Assert
+        Assert.False(firedAny);
+        Assert.Null(nextDue);
+        Assert.Equal(1, store.ListBlobsCallCount);
+    }
+
+    [Fact]
     public async Task SameWorkerLocalFastPath_ReducesInboxBlobWritesComparedToInboxOnly()
     {
         // Arrange

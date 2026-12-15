@@ -2442,8 +2442,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
     async Task RunEntityTimerPollLoopAsync(CancellationToken stoppingToken)
     {
-        TimeSpan currentDelay = TimeSpan.FromMilliseconds(100);
-        TimeSpan maxDelay = this.options.MaxInboxPollingInterval;
+        TimeSpan idleDelay = this.options.MaxInboxPollingInterval;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -2467,11 +2466,10 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             if (firedAny)
             {
-                currentDelay = TimeSpan.FromMilliseconds(100);
                 continue;
             }
 
-            TimeSpan waitDelay = currentDelay;
+            TimeSpan waitDelay = idleDelay;
             if (nextDueDelay is { } soon && soon < waitDelay)
             {
                 waitDelay = soon < TimeSpan.FromMilliseconds(20) ? TimeSpan.FromMilliseconds(20) : soon;
@@ -2479,16 +2477,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             try
             {
-                bool woken = await this.entityTimerWakeSignal.WaitAsync(waitDelay, stoppingToken).ConfigureAwait(false);
-                if (woken)
-                {
-                    currentDelay = TimeSpan.FromMilliseconds(100);
-                }
-                else
-                {
-                    TimeSpan doubled = TimeSpan.FromTicks(currentDelay.Ticks * 2);
-                    currentDelay = doubled < maxDelay ? doubled : maxDelay;
-                }
+                await this.entityTimerWakeSignal.WaitAsync(waitDelay, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -2497,9 +2486,12 @@ public sealed partial class AzureBlobDurableTaskBackend
         }
     }
 
+    const int MaxEntityTimersPerPoll = 256;
+
     /// <summary>
-    /// Lists the head of <c>timers/pNNN/</c> for owned partitions (0 GETs when nothing is due) and delivers
-    /// due scheduled signals to their target entities before deleting the timer blobs.
+    /// Issues one worker-level <c>ListBlobsPage("timers/")</c> call (falling back to per-partition listing only
+    /// if the global page truncates) and delivers due scheduled signals to their target entities before deleting
+    /// the timer blobs.
     /// </summary>
     internal async Task<(bool FiredAny, TimeSpan? NextDueDelay)> DrainDueEntityTimersOnceAsync(CancellationToken cancellationToken)
     {
@@ -2509,43 +2501,107 @@ public sealed partial class AzureBlobDurableTaskBackend
         TimeSpan? earliestFutureDelay = null;
 
         int[] ownedIds = [.. this.ownedPartitions.Keys.Order()];
-        foreach (int partId in ownedIds)
+        if (ownedIds.Length == 0)
         {
-            if (cancellationToken.IsCancellationRequested || !this.TryGetOwnedReadyPartition(partId, out OwnedPartitionState partition))
+            return (false, null);
+        }
+
+        // Single O(1) worker-level ListBlobs("timers/") call on normal/idle polls (zero per-partition scaling cost).
+        BlobListPageData globalPage = await this.store
+            .ListBlobsPageAsync(
+                BlobNaming.EntityTimersPrefix,
+                includeMetadata: false,
+                continuationToken: null,
+                pageSizeHint: MaxEntityTimersPerPoll,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        Dictionary<int, List<string>> dueByPartition = [];
+        HashSet<int> partitionsReachedFuture = [];
+        HashSet<int> partitionsSeenInGlobal = [];
+
+        void ProcessTimerItem(string blobName, int partId, long dueTicks)
+        {
+            if (partitionsReachedFuture.Contains(partId))
             {
-                continue;
+                return;
             }
 
-            BlobListPageData page = await this.store
-                .ListBlobsPageAsync(BlobNaming.PartitionTimersPrefix(partId), includeMetadata: false, continuationToken: null, pageSizeHint: 64, cancellationToken)
-                .ConfigureAwait(false);
-
-            List<string> dueBlobNames = [];
-            foreach (BlobListItemData item in page.Items)
+            if (dueTicks <= nowTicks)
             {
-                if (!BlobNaming.TryParseEntityTimerBlobDueTicks(item.Name, partId, out long dueTicks))
+                if (!dueByPartition.TryGetValue(partId, out List<string>? list))
+                {
+                    list = [];
+                    dueByPartition[partId] = list;
+                }
+
+                list.Add(blobName);
+            }
+            else
+            {
+                // Within each timers/pNNN/ prefix, blobs are sorted chronologically by dueTicks.
+                partitionsReachedFuture.Add(partId);
+                TimeSpan remaining = TimeSpan.FromTicks(dueTicks - nowTicks);
+                if (earliestFutureDelay is null || remaining < earliestFutureDelay.Value)
+                {
+                    earliestFutureDelay = remaining;
+                }
+            }
+        }
+
+        foreach (BlobListItemData item in globalPage.Items)
+        {
+            if (BlobNaming.TryParseEntityTimerBlobPath(item.Name, out int partId, out long dueTicks)
+                && this.TryGetOwnedReadyPartition(partId, out _))
+            {
+                partitionsSeenInGlobal.Add(partId);
+                ProcessTimerItem(item.Name, partId, dueTicks);
+            }
+        }
+
+        // Anti-starvation fallback: only when the global 256-blob page truncated, check any owned partitions
+        // that did not appear in the global page (e.g., if a lower-numbered unowned partition has >256 future timers).
+        if (!string.IsNullOrEmpty(globalPage.ContinuationToken))
+        {
+            foreach (int ownedPartId in ownedIds)
+            {
+                if (cancellationToken.IsCancellationRequested
+                    || partitionsSeenInGlobal.Contains(ownedPartId)
+                    || !this.TryGetOwnedReadyPartition(ownedPartId, out _))
                 {
                     continue;
                 }
 
-                if (dueTicks <= nowTicks)
-                {
-                    dueBlobNames.Add(item.Name);
-                }
-                else
-                {
-                    // Blob names are lexicographically sorted by dueTicks: the first future blob bounds the rest!
-                    TimeSpan remaining = TimeSpan.FromTicks(dueTicks - nowTicks);
-                    if (earliestFutureDelay is null || remaining < earliestFutureDelay.Value)
-                    {
-                        earliestFutureDelay = remaining;
-                    }
+                BlobListPageData partPage = await this.store
+                    .ListBlobsPageAsync(
+                        BlobNaming.PartitionTimersPrefix(ownedPartId),
+                        includeMetadata: false,
+                        continuationToken: null,
+                        pageSizeHint: 64,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
-                    break;
+                foreach (BlobListItemData item in partPage.Items)
+                {
+                    if (BlobNaming.TryParseEntityTimerBlobDueTicks(item.Name, ownedPartId, out long dueTicks))
+                    {
+                        ProcessTimerItem(item.Name, ownedPartId, dueTicks);
+                        if (partitionsReachedFuture.Contains(ownedPartId))
+                        {
+                            break;
+                        }
+                    }
                 }
             }
+        }
 
-            if (dueBlobNames.Count == 0)
+        foreach (KeyValuePair<int, List<string>> partEntry in dueByPartition)
+        {
+            int partId = partEntry.Key;
+            List<string> dueBlobNames = partEntry.Value;
+            if (dueBlobNames.Count == 0
+                || cancellationToken.IsCancellationRequested
+                || !this.TryGetOwnedReadyPartition(partId, out _))
             {
                 continue;
             }
@@ -2593,7 +2649,7 @@ public sealed partial class AzureBlobDurableTaskBackend
 
             foreach (var pair in byEntity)
             {
-                if (!this.TryGetOwnedReadyPartition(partId, out partition))
+                if (!this.TryGetOwnedReadyPartition(partId, out OwnedPartitionState partition))
                 {
                     break;
                 }

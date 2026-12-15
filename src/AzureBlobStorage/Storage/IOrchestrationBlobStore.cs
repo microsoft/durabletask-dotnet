@@ -313,23 +313,33 @@ internal static class BlobNaming
     public static string EntityTimerBlobName(int partitionId, DateTimeOffset dueTimeUtc, string messageId)
         => $"{EntityTimersPrefix}p{partitionId:D3}/{dueTimeUtc.UtcTicks:D19}-{EncodeInstanceId(messageId)}";
 
-    public static bool TryParseEntityTimerBlobDueTicks(string blobName, int expectedPartitionId, out long dueTicks)
+    public static bool TryParseEntityTimerBlobPath(string blobName, out int partitionId, out long dueTicks)
     {
+        partitionId = -1;
         dueTicks = 0;
-        string prefix = PartitionTimersPrefix(expectedPartitionId);
-        if (!blobName.StartsWith(prefix, StringComparison.Ordinal))
+        if (!TryParsePartitionedPath(blobName, EntityTimersPrefix, out partitionId, out string remainder))
         {
             return false;
         }
 
-        ReadOnlySpan<char> remainder = blobName.AsSpan(prefix.Length);
         int dash = remainder.IndexOf('-');
         if (dash <= 0)
         {
             return false;
         }
 
-        return long.TryParse(remainder[..dash], NumberStyles.None, CultureInfo.InvariantCulture, out dueTicks);
+        return long.TryParse(remainder.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out dueTicks);
+    }
+
+    public static bool TryParseEntityTimerBlobDueTicks(string blobName, int expectedPartitionId, out long dueTicks)
+    {
+        if (TryParseEntityTimerBlobPath(blobName, out int actualPart, out dueTicks) && actualPart == expectedPartitionId)
+        {
+            return true;
+        }
+
+        dueTicks = 0;
+        return false;
     }
 
     public static void ValidateEntityId(EntityInstanceId entityId)

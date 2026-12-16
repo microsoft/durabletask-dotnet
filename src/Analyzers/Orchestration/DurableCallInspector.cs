@@ -14,6 +14,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
     readonly Dictionary<IParameterSymbol, IOperation> callbacks = new(SymbolEqualityComparer.Default);
     readonly Dictionary<IMethodSymbol, (bool Work, bool Checkpoint)> effects = new(SymbolEqualityComparer.Default);
     readonly Dictionary<IMethodSymbol, bool> iterators = new(SymbolEqualityComparer.Default);
+    int recursionCuts;
     bool schedulesWork;
     bool checkpoints;
 
@@ -42,6 +43,21 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         }
 
         base.VisitConditional(operation);
+    }
+
+    /// <inheritdoc/>
+    public override void VisitBinaryOperator(IBinaryOperation operation)
+    {
+        if (operation.OperatorMethod is null &&
+            operation.LeftOperand.ConstantValue is { HasValue: true, Value: bool left } &&
+            ((!left && operation.OperatorKind == BinaryOperatorKind.ConditionalAnd) ||
+             (left && operation.OperatorKind == BinaryOperatorKind.ConditionalOr)))
+        {
+            this.Visit(operation.LeftOperand);
+            return;
+        }
+
+        base.VisitBinaryOperator(operation);
     }
 
     /// <inheritdoc/>
@@ -189,6 +205,19 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         return iterator;
     }
 
+    bool TryEnter(ISymbol symbol)
+    {
+        if (this.active.Add(symbol))
+        {
+            return true;
+        }
+
+        // Every enclosing helper now has a partial view of the cycle. Keep
+        // its effects for this call, but don't reuse them at another call site.
+        this.recursionCuts++;
+        return false;
+    }
+
     void InspectMethod(IMethodSymbol method, IInvocationOperation? call, bool enumerate = false)
     {
         if (IsContextMethod(method, symbols))
@@ -216,11 +245,12 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             return;
         }
 
-        if (!this.active.Add(method))
+        if (!this.TryEnter(method))
         {
             return;
         }
 
+        int cutsAtEntry = this.recursionCuts;
         bool outerWork = this.schedulesWork;
         bool outerCheckpoint = this.checkpoints;
         this.schedulesWork = this.checkpoints = false;
@@ -249,7 +279,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         }
 
         this.active.Remove(method);
-        if (cacheable)
+        if (cacheable && this.recursionCuts == cutsAtEntry)
         {
             this.effects[method] = (this.schedulesWork, this.checkpoints);
         }
@@ -279,14 +309,14 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             case IDelegateCreationOperation creation:
                 this.FollowCallback(creation.Target);
                 break;
-            case ILocalReferenceOperation reference when this.active.Add(reference.Local):
+            case ILocalReferenceOperation reference when this.TryEnter(reference.Local):
                 this.FollowCallback(LocalValue(reference), enumerate);
                 this.active.Remove(reference.Local);
                 break;
             case IParameterReferenceOperation parameter when this.callbacks.TryGetValue(parameter.Parameter, out IOperation value):
                 this.FollowCallback(value);
                 break;
-            case IAnonymousFunctionOperation lambda when this.active.Add(lambda.Symbol):
+            case IAnonymousFunctionOperation lambda when this.TryEnter(lambda.Symbol):
                 this.Visit(lambda.Body);
                 this.active.Remove(lambda.Symbol);
                 break;
@@ -318,7 +348,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         }
 
         SyntaxReference declaration = method.DeclaringSyntaxReferences[0];
-        if (!compilation.ContainsSyntaxTree(declaration.SyntaxTree) || !this.active.Add(method))
+        if (!compilation.ContainsSyntaxTree(declaration.SyntaxTree) || !this.TryEnter(method))
         {
             return;
         }

@@ -1720,6 +1720,165 @@ public class MyOrchestrator : TaskOrchestrator<object, object>
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
     }
 
+    /// <summary>Large offsets are safe for short loops, but inclusive integer extrema allow wraparound.</summary>
+    [Fact]
+    public async Task OffsetCounters_OnlyWraparoundReportsDiagnosticsAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, object input)
+    {
+        for (int i = 1000; i < 1001; i++)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        int limit = 1001;
+        for (int i = 1000; i < limit; i++)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        for (int i = -1000; i > -1001; i--)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        {|#0:for|} (int i = int.MaxValue - 1; i <= int.MaxValue; i++)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        {|#1:for|} (int i = int.MinValue + 1; i >= int.MinValue; i--)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+
+        return null;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(
+            code,
+            BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"),
+            BuildDiagnostic().WithLocation(1).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>An inherited entry point dispatches to the concrete override, not unrelated helpers.</summary>
+    [Fact]
+    public async Task InheritedRunAsync_ReportsOverrideButNotUnusedHelperAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public abstract class Base : TaskOrchestrator<object, object>
+{
+    public override Task<object> RunAsync(TaskOrchestrationContext context, object input) => this.PollAsync(context);
+
+    protected abstract Task<object> PollAsync(TaskOrchestrationContext context);
+}
+
+public class Derived : Base
+{
+    protected override async Task<object> PollAsync(TaskOrchestrationContext context)
+    {
+        {|#0:while|} (true)
+        {
+            await context.CallActivityAsync(""Poll"");
+        }
+    }
+
+    private static async Task UnusedAsync(TaskOrchestrationContext context)
+    {
+        while (true)
+        {
+            await context.CallActivityAsync(""Unused"");
+        }
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("Derived"));
+    }
+
+    /// <summary>Only a checkpoint on an evaluated right operand can suppress the warning.</summary>
+    [Theory]
+    [InlineData("false &&", "true &&")]
+    [InlineData("true ||", "false ||")]
+    public async Task ShortCircuit_OnlySkippedCheckpointReportsDiagnosticAsync(string skipped, string evaluated)
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<bool, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext context, bool input)
+    {
+        {|#0:while|} (input)
+        {
+            input = await context.CallActivityAsync<bool>(""Poll"");
+            _ = " + skipped + @" TryCheckpoint(context);
+        }
+
+        while (true)
+        {
+            await context.CallActivityAsync(""Poll"");
+            _ = " + evaluated + @" TryCheckpoint(context);
+        }
+    }
+
+    private static bool TryCheckpoint(TaskOrchestrationContext context)
+    {
+        context.ContinueAsNew(null);
+        return true;
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
+    /// <summary>Visiting the other side of a recursive call cycle first must not hide the loop's activity.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("await AAsync(ctx, true);")]
+    public async Task MutuallyRecursiveHelpers_ReportRegardlessOfCallOrderAsync(string firstCall)
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class MyOrchestrator : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext ctx, object input)
+    {
+        " + firstCall + @"
+        {|#0:while|} (true)
+        {
+            await BAsync(ctx);
+        }
+    }
+
+    private static async Task AAsync(TaskOrchestrationContext ctx, bool recurse)
+    {
+        if (recurse)
+        {
+            await BAsync(ctx);
+        }
+
+        await ctx.CallActivityAsync(""Poll"");
+    }
+
+    private static Task BAsync(TaskOrchestrationContext ctx) => AAsync(ctx, false);
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("MyOrchestrator"));
+    }
+
     static DiagnosticResult BuildDiagnostic()
     {
         return VerifyCS.Diagnostic(ContinueAsNewOrchestrationAnalyzer.DiagnosticId);

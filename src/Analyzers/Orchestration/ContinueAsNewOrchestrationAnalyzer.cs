@@ -55,9 +55,9 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
         /// <inheritdoc/>
         public override void VisitTaskOrchestrator(SemanticModel semanticModel, MethodDeclarationSyntax methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
         {
-            // The base analyzer offers every method accepting a context. Start at
-            // RunAsync and let the walker follow only helpers that are called.
-            if (methodSyntax.Identifier.ValueText == "RunAsync")
+            // An inherited RunAsync can dispatch to a context-taking override.
+            // The call site alone only identifies the base declaration.
+            if (methodSyntax.Identifier.ValueText == "RunAsync" || methodSymbol.IsOverride)
             {
                 this.VisitMethod(semanticModel, methodSyntax, methodSymbol, orchestrationName, reportDiagnostic);
             }

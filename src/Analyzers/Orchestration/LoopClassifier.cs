@@ -21,8 +21,6 @@ namespace Microsoft.DurableTask.Analyzers.Orchestration;
 /// </remarks>
 static class LoopClassifier
 {
-    const int MaxBoundedLoopConstant = 1000;
-
     internal enum Result
     {
         Unknown,
@@ -186,12 +184,13 @@ static class LoopClassifier
             return false;
         }
 
-        // Inclusive comparisons need space for one final step past the limit.
-        bool inclusive = !exitGuard && comparison.RightOperand.ConstantValue.HasValue;
+        // A strict unit step stops at the limit. An inclusive test must be able
+        // to step past it without wrapping at the edge of the int range.
+        int? limit = comparison.RightOperand.ConstantValue is { HasValue: true, Value: int value } ? value : null;
         bool ascending = comparison.OperatorKind == (exitGuard ? BinaryOperatorKind.GreaterThanOrEqual : BinaryOperatorKind.LessThan) ||
-            (inclusive && comparison.OperatorKind == BinaryOperatorKind.LessThanOrEqual);
+            (!exitGuard && comparison.OperatorKind == BinaryOperatorKind.LessThanOrEqual && limit < int.MaxValue);
         bool descending = comparison.OperatorKind == (exitGuard ? BinaryOperatorKind.LessThanOrEqual : BinaryOperatorKind.GreaterThan) ||
-            (inclusive && comparison.OperatorKind == BinaryOperatorKind.GreaterThanOrEqual);
+            (!exitGuard && comparison.OperatorKind == BinaryOperatorKind.GreaterThanOrEqual && limit > int.MinValue);
         if (!ascending && !descending)
         {
             return false;
@@ -257,8 +256,7 @@ static class LoopClassifier
         }
     }
 
-    // A stable runtime limit need not be small. MaxBoundedLoopConstant filters
-    // constant bounds, not the number of iterations or the size of the history.
+    // The limit's magnitude says nothing about the trip count (e.g. 1000 to 1001).
     static bool IsStableLimit(ILoopOperation loop, IOperation limit)
     {
         if (limit.Type?.SpecialType != SpecialType.System_Int32)
@@ -268,7 +266,7 @@ static class LoopClassifier
 
         return limit switch
         {
-            { ConstantValue: { HasValue: true, Value: int value } } => value is >= -MaxBoundedLoopConstant and <= MaxBoundedLoopConstant,
+            { ConstantValue.HasValue: true } => true,
             ILocalReferenceOperation local => IsStableLocal(loop, local.Local),
             IParameterReferenceOperation parameter => !loop.Descendants().Any(op => Writes(op, parameter.Parameter)),
             IFieldReferenceOperation { Field.IsReadOnly: true, Instance: null or IInstanceReferenceOperation } => true,

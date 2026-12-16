@@ -55,8 +55,9 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
         /// <inheritdoc/>
         public override void VisitTaskOrchestrator(SemanticModel semanticModel, MethodDeclarationSyntax methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
         {
-            // An inherited RunAsync can dispatch to a context-taking override.
-            // The call site alone only identifies the base declaration.
+            // An inherited RunAsync may call an overridden helper.
+            // Visit overrides directly because the call walker only sees
+            // the base method at the call site.
             if (methodSyntax.Identifier.ValueText == "RunAsync" || methodSymbol.IsOverride)
             {
                 this.VisitMethod(semanticModel, methodSyntax, methodSymbol, orchestrationName, reportDiagnostic);

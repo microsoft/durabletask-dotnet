@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Operations;
@@ -12,11 +12,8 @@ using static Microsoft.DurableTask.Analyzers.Orchestration.ContinueAsNewOrchestr
 namespace Microsoft.DurableTask.Analyzers.Orchestration;
 
 /// <summary>
-/// Analyzer that reports a warning when an orchestration contains an unconditional while loop
-/// that calls any TaskOrchestrationContext method (e.g. CallActivityAsync, WaitForExternalEvent,
-/// CallSubOrchestratorAsync, CreateTimer) but no ContinueAsNew call within that loop.
-/// Every orchestration API call adds to the replay history, so unbounded loops without
-/// ContinueAsNew lead to unbounded history growth.
+/// Reports potentially unbounded while, do and for loops that schedule durable
+/// operations without calling <c>ContinueAsNew</c>.
 /// </summary>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<ContinueAsNewOrchestrationVisitor>
@@ -42,68 +39,62 @@ public sealed class ContinueAsNewOrchestrationAnalyzer : OrchestrationAnalyzer<C
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => [Rule];
 
     /// <summary>
-    /// Visitor that inspects orchestration methods for unbounded loops without ContinueAsNew.
-    /// Only direct invocations within the loop body are considered; calls made through helper
-    /// methods invoked from the loop are not tracked back to the loop context.
+    /// Inspects orchestration entry points and the helpers they execute.
     /// </summary>
     public sealed class ContinueAsNewOrchestrationVisitor : MethodProbeOrchestrationVisitor
     {
+        readonly ConcurrentDictionary<Location, byte> reportedLocations = new();
+
         /// <inheritdoc/>
-        public override bool Initialize()
+        public override bool Initialize() => this.KnownTypeSymbols.TaskOrchestrationContext is not null;
+
+        /// <inheritdoc/>
+        public override void VisitDurableFunction(SemanticModel semanticModel, MethodDeclarationSyntax methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
+            => this.VisitMethod(semanticModel, methodSyntax, methodSymbol, orchestrationName, reportDiagnostic);
+
+        /// <inheritdoc/>
+        public override void VisitTaskOrchestrator(SemanticModel semanticModel, MethodDeclarationSyntax methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
         {
-            return this.KnownTypeSymbols.TaskOrchestrationContext is not null;
+            // An inherited RunAsync may call an overridden helper.
+            // Visit overrides directly because the call walker only sees
+            // the base method at the call site.
+            if (methodSyntax.Identifier.ValueText == "RunAsync" || methodSymbol.IsOverride)
+            {
+                this.VisitMethod(semanticModel, methodSyntax, methodSymbol, orchestrationName, reportDiagnostic);
+            }
         }
+
+        /// <inheritdoc/>
+        public override void VisitFuncOrchestrator(SemanticModel semanticModel, SyntaxNode methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
+            => this.VisitMethod(semanticModel, methodSyntax, methodSymbol, orchestrationName, reportDiagnostic);
 
         /// <inheritdoc/>
         protected override void VisitMethod(SemanticModel semanticModel, SyntaxNode methodSyntax, IMethodSymbol methodSymbol, string orchestrationName, Action<Diagnostic> reportDiagnostic)
         {
-            foreach (WhileStatementSyntax whileStatement in methodSyntax.DescendantNodes().OfType<WhileStatementSyntax>())
+            if (semanticModel.SyntaxTree != methodSyntax.SyntaxTree)
             {
-                if (!IsAlwaysTrueCondition(whileStatement.Condition))
+                if (!this.Compilation.ContainsSyntaxTree(methodSyntax.SyntaxTree))
                 {
-                    continue;
+                    return;
                 }
 
-                IOperation? whileOperation = semanticModel.GetOperation(whileStatement);
-                if (whileOperation is not IWhileLoopOperation whileLoop || whileLoop.Body is null)
-                {
-                    continue;
-                }
-
-                bool hasHistoryGrowingCall = false;
-                bool hasContinueAsNew = false;
-
-                foreach (IInvocationOperation invocation in whileLoop.Body.Descendants().OfType<IInvocationOperation>())
-                {
-                    IMethodSymbol targetMethod = invocation.TargetMethod;
-
-                    if (targetMethod.IsEqualTo(this.KnownTypeSymbols.TaskOrchestrationContext, "ContinueAsNew"))
-                    {
-                        hasContinueAsNew = true;
-                    }
-                    else if (SymbolEqualityComparer.Default.Equals(targetMethod.ContainingType, this.KnownTypeSymbols.TaskOrchestrationContext) ||
-                             SymbolEqualityComparer.Default.Equals(targetMethod.ContainingType?.OriginalDefinition, this.KnownTypeSymbols.TaskOrchestrationContext))
-                    {
-                        hasHistoryGrowingCall = true;
-                    }
-
-                    if (hasHistoryGrowingCall && hasContinueAsNew)
-                    {
-                        break;
-                    }
-                }
-
-                if (hasHistoryGrowingCall && !hasContinueAsNew)
-                {
-                    reportDiagnostic(Diagnostic.Create(Rule, whileStatement.WhileKeyword.GetLocation(), orchestrationName));
-                }
+                semanticModel = this.Compilation.GetSemanticModel(methodSyntax.SyntaxTree);
             }
-        }
 
-        static bool IsAlwaysTrueCondition(ExpressionSyntax condition)
-        {
-            return condition is LiteralExpressionSyntax literal
-                && literal.IsKind(SyntaxKind.TrueLiteralExpression);
+            DurableCallInspector inspector = new(this.Compilation, this.KnownTypeSymbols, location =>
+            {
+                if (this.reportedLocations.TryAdd(location, 0))
+                {
+                    reportDiagnostic(Diagnostic.Create(Rule, location, orchestrationName));
+                }
+            });
+            inspector.Visit(semanticModel.GetOperation(methodSyntax) switch
+            {
+                IAnonymousFunctionOperation lambda => lambda.Body,
+                ILocalFunctionOperation local => local.Body,
+                IOperation root => root,
+                null => null,
+            });
         }
     }
 }

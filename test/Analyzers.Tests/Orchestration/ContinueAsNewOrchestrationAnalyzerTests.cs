@@ -1805,6 +1805,89 @@ public class Derived : Base
         await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("Derived"));
     }
 
+    /// <summary>An override can skip the checkpoint even if the base helper was inspected before the loop.</summary>
+    [Theory]
+    [InlineData("", "this.Checkpoint(ctx);")]
+    [InlineData("this.Checkpoint(ctx);", "this.Checkpoint(ctx);")]
+    [InlineData("Action<TaskOrchestrationContext> checkpoint = this.Checkpoint;", "checkpoint(ctx);")]
+    public async Task VirtualCheckpoint_EmptyOverrideReportsBaseLoopAsync(string setup, string checkpointCall)
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public class BaseJob : TaskOrchestrator<object, object>
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext ctx, object input)
+    {
+        " + setup + @"
+        {|#0:while|} (true)
+        {
+            await ctx.CallActivityAsync(""Poll"");
+            " + checkpointCall + @"
+        }
+    }
+
+    protected virtual void Checkpoint(TaskOrchestrationContext ctx) => ctx.ContinueAsNew(null);
+}
+
+public class Job : BaseJob
+{
+    protected override void Checkpoint(TaskOrchestrationContext ctx)
+    {
+    }
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code, BuildDiagnostic().WithLocation(0).WithArguments("BaseJob"));
+    }
+
+    /// <summary>Explicit base calls and sealed overrides both have a known checkpoint implementation.</summary>
+    [Fact]
+    public async Task VirtualCheckpoint_ExplicitBaseAndSealedOverrideDoNotReportAsync()
+    {
+        // Arrange
+        string code = Wrapper.WrapTaskOrchestrator(@"
+public abstract class BaseJob : TaskOrchestrator<object, object>
+{
+    protected virtual void Checkpoint(TaskOrchestrationContext ctx) => ctx.ContinueAsNew(null);
+}
+
+public class ExplicitBaseJob : BaseJob
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext ctx, object input)
+    {
+        while (true)
+        {
+            await ctx.CallActivityAsync(""Poll"");
+            base.Checkpoint(ctx);
+            this.Checkpoint(ctx);
+        }
+    }
+
+    protected override void Checkpoint(TaskOrchestrationContext ctx)
+    {
+    }
+}
+
+public class SealedOverrideJob : BaseJob
+{
+    public override async Task<object> RunAsync(TaskOrchestrationContext ctx, object input)
+    {
+        while (true)
+        {
+            await ctx.CallActivityAsync(""Poll"");
+            this.Checkpoint(ctx);
+        }
+    }
+
+    protected sealed override void Checkpoint(TaskOrchestrationContext ctx) => ctx.ContinueAsNew(null);
+}
+");
+
+        // Act and Assert
+        await VerifyCS.VerifyDurableTaskAnalyzerAsync(code);
+    }
+
     /// <summary>Only a checkpoint on an evaluated right operand can suppress the warning.</summary>
     [Theory]
     [InlineData("false &&", "true &&")]

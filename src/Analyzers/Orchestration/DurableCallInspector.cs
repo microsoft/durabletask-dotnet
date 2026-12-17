@@ -98,7 +98,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             }
         }
 
-        this.InspectMethod(method, operation);
+        this.InspectCall(method, operation);
     }
 
     static bool IsContextMethod(IMethodSymbol targetMethod, KnownTypeSymbols symbols)
@@ -218,7 +218,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
         return false;
     }
 
-    void InspectMethod(IMethodSymbol method, IInvocationOperation? call, bool enumerate = false)
+    void InspectCall(IMethodSymbol method, IOperation site, bool enumerate = false)
     {
         if (IsContextMethod(method, symbols))
         {
@@ -228,6 +228,29 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
             return;
         }
 
+        // An override may omit ContinueAsNew. Keep possible work, but don't let
+        // the base body alone suppress a warning, even on a cache hit.
+        bool canOverride = !method.IsSealed && site is
+            IInvocationOperation { IsVirtual: true, Instance: not { Type.IsSealed: true } } or
+            IMethodReferenceOperation { IsVirtual: true, Instance: not { Type.IsSealed: true } };
+        bool priorCheckpoint = this.checkpoints;
+        if (enumerate && !this.IsIterator(method.OriginalDefinition))
+        {
+            this.FollowReturnedQuery(method.OriginalDefinition);
+        }
+        else
+        {
+            this.InspectMethod(method, site as IInvocationOperation, enumerate);
+        }
+
+        if (canOverride)
+        {
+            this.checkpoints = priorCheckpoint;
+        }
+    }
+
+    void InspectMethod(IMethodSymbol method, IInvocationOperation? call, bool enumerate)
+    {
         method = method.OriginalDefinition;
         if (method.DeclaringSyntaxReferences.IsEmpty || (!enumerate && this.IsIterator(method)))
         {
@@ -321,7 +344,7 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
                 this.active.Remove(lambda.Symbol);
                 break;
             case IMethodReferenceOperation method:
-                this.InspectMethod(method.Method, null);
+                this.InspectCall(method.Method, method);
                 break;
             case IInvocationOperation query when enumerate && query.TargetMethod.ContainingType?.ToDisplayString() == "System.Linq.Enumerable" &&
                 query.TargetMethod.Name is "Select" or "SelectMany" or "Where":
@@ -331,11 +354,8 @@ sealed class DurableCallInspector(Compilation compilation, KnownTypeSymbols symb
                 }
 
                 break;
-            case IInvocationOperation iterator when enumerate && this.IsIterator(iterator.TargetMethod.OriginalDefinition):
-                this.InspectMethod(iterator.TargetMethod, iterator, enumerate: true);
-                break;
             case IInvocationOperation helper when enumerate:
-                this.FollowReturnedQuery(helper.TargetMethod.OriginalDefinition);
+                this.InspectCall(helper.TargetMethod, helper, enumerate: true);
                 break;
         }
     }

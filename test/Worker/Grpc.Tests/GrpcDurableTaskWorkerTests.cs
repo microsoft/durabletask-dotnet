@@ -909,6 +909,56 @@ public class GrpcDurableTaskWorkerTests
         logs.Should().Contain(log => log.Message.Contains("Recreating gRPC channel to backend"));
     }
 
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 4)]
+    public async Task WorkerHeartbeats_OpeningPingPreservesReconnectBackoffAsync(bool sendRegularPing, int expectedStreams)
+    {
+        // 1. Request a new channel after three consecutive failures.
+        using CancellationTokenSource shutdown = new(TimeSpan.FromSeconds(5));
+        GrpcDurableTaskWorkerOptions options = new();
+        options.ConfigureForAzureManaged();
+        options.Internal.ChannelRecreateFailureThreshold = 3;
+        options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        TestLogProvider logs = new(new NullOutput());
+        GrpcDurableTaskWorker worker = CreateWorker(
+            options,
+            new DurableTaskWorkerOptions { Logging = { UseLegacyCategories = false } },
+            new SimpleLoggerFactory(logs));
+
+        // 2. Fail each stream after the opening ping. Only stream two may also send a regular ping.
+        ScriptedWorkerCallInvoker invoker = new(
+            (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
+            (stream, _) => CreateServerStreamingCall(new ScriptedWorkItemReader((read, _) =>
+            {
+                if (stream > expectedStreams)
+                {
+                    shutdown.Cancel();
+                }
+                else if (read == 1)
+                {
+                    return Task.FromResult(OpeningPing($"stream-{stream}", TimeSpan.FromSeconds(30)));
+                }
+                else if (sendRegularPing && stream == 2 && read == 2)
+                {
+                    return Task.FromResult(new P.WorkItem { HealthPing = new() });
+                }
+
+                throw new RpcException(new Status(StatusCode.Unavailable, "Stream lost"));
+            })));
+        object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
+        ProcessorExitReason reason = await InvokeProcessorExecuteAsync(processor, shutdown.Token);
+
+        // 3. Only the regular ping resets the failure count and retry attempt.
+        Assert.Equal(ProcessorExitReason.ChannelRecreateRequested, reason);
+        Assert.Equal(expectedStreams, invoker.GetWorkItemsCallCount);
+        Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
+        int[] expectedAttempts = sendRegularPing ? [0, 0, 1] : [0, 1];
+        Assert.Equal(
+            expectedAttempts.Select(attempt => $"Reconnect attempt {attempt} will retry after 0 ms."),
+            entries.Where(entry => entry.EventId.Name == "ReconnectBackoff").Select(entry => entry.Message));
+    }
+
     [Fact]
     public async Task WorkerHeartbeats_KeepSendingUntilTheStreamEndsAsync()
     {

@@ -159,6 +159,7 @@ public class WorkItemStreamConsumerTests
     public async Task WorkerHeartbeats_StopOnCloseOrSilentDisconnectAsync(bool silent)
     {
         // 1. Start the heartbeat loop and then close the stream or stop sending.
+        int timerArms = 0;
         CancellationToken heartbeatToken = default;
         async IAsyncEnumerable<P.WorkItem> Stream([EnumeratorCancellation] CancellationToken ct)
         {
@@ -176,13 +177,18 @@ public class WorkItemStreamConsumerTests
             _ => { },
             null,
             CancellationToken.None,
+            onSilentDisconnectTimerArmed: () => timerArms++,
             sendHeartbeats: (_, ct) =>
             {
                 heartbeatToken = ct;
                 return Task.Delay(Timeout.Infinite, ct);
             }).WaitAsync(TimeSpan.FromSeconds(5));
 
-        // 3. Cleanup cancels the heartbeat and preserves the reason for closing.
+        // 3. The opening ping restarts the timer but leaves the retry counters alone.
+        Assert.Equal(2, timerArms);
+        Assert.False(result.FirstMessageObserved);
+
+        // 4. Cleanup cancels the heartbeat and preserves the reason for closing.
         Assert.True(heartbeatToken.IsCancellationRequested);
         Assert.Equal(silent ? WorkItemStreamOutcome.SilentDisconnect : WorkItemStreamOutcome.GracefulDrain, result.Outcome);
     }

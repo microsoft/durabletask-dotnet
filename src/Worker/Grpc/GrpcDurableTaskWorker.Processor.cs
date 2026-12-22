@@ -61,11 +61,8 @@ sealed partial class GrpcDurableTaskWorker
 
         public async Task<ProcessorExitReason> ExecuteAsync(CancellationToken cancellation)
         {
-            // Tracks consecutive failures against the same channel. Reset only after the stream
-            // has actually delivered a message (HelloAsync alone is not proof the channel is healthy).
+            // Reset both counters when the stream delivers work or a regular ping.
             int consecutiveChannelFailures = 0;
-
-            // Tracks consecutive retry attempts for backoff calculation. Reset on first stream message.
             int reconnectAttempt = 0;
             Random backoffRandom = GrpcBackoff.CreateRandom();
 
@@ -425,15 +422,8 @@ sealed partial class GrpcDurableTaskWorker
                     break;
 
                 case WorkItemStreamOutcome.GracefulDrain:
-                    // Canonical signal sent by the backend during a graceful drain (HTTP/2 GOAWAY +
-                    // OK trailers when a DTS instance is being replaced). Log it explicitly so
-                    // operators can see it. Only count it toward the channel-poisoned threshold when
-                    // the stream produced no messages: a stream that successfully delivered work and
-                    // was then closed by the server is healthy behavior (e.g. routine rolling
-                    // upgrade), and counting those would let a long-lived process accumulate spurious
-                    // "poison" credits across many healthy drains. An empty drain, on the other hand,
-                    // is a strong signal the channel is latched onto a dead/evacuated backend and
-                    // needs to be recreated to pick up fresh DNS/routing.
+                    // A healthy backend can close the stream during an upgrade.
+                    // Count the close as a failure only if no work or regular ping arrived.
                     this.Logger.StreamEndedByPeer();
                     if (!result.FirstMessageObserved)
                     {

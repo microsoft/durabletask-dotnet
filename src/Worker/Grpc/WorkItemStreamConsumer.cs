@@ -25,7 +25,7 @@ internal enum WorkItemStreamOutcome
 
 /// <summary>Result of consuming a work-item stream.</summary>
 /// <param name="Outcome">Why the loop terminated.</param>
-/// <param name="FirstMessageObserved">Whether at least one message was delivered before termination.</param>
+/// <param name="FirstMessageObserved">Whether the stream delivered work or a regular ping.</param>
 internal readonly record struct WorkItemStreamResult(WorkItemStreamOutcome Outcome, bool FirstMessageObserved);
 
 /// <summary>
@@ -59,8 +59,7 @@ internal static class WorkItemStreamConsumer
     /// timer has been re-armed.
     /// </param>
     /// <param name="onFirstMessage">
-    /// Optional callback invoked exactly once when the first message is observed. Used by callers to
-    /// reset retry counters that should only count consecutive transport failures.
+    /// Called once when the stream delivers its first work item or regular ping.
     /// </param>
     /// <param name="cancellation">Outer worker cancellation token.</param>
     /// <param name="onSilentDisconnectTimerArmed">
@@ -73,7 +72,7 @@ internal static class WorkItemStreamConsumer
     /// </param>
     /// <param name="recovery">Coordinates the incoming ping timeout with settlement recovery.</param>
     /// <param name="sendHeartbeats">Sends heartbeats for this stream until its token is canceled.</param>
-    /// <returns>The classified outcome plus whether any message was observed.</returns>
+    /// <returns>The outcome and whether the stream delivered work or a regular ping.</returns>
     public static async Task<WorkItemStreamResult> ConsumeAsync(
         Func<CancellationToken, Action, IAsyncEnumerable<P.WorkItem>> openStream,
         TimeSpan silentDisconnectTimeout,
@@ -127,14 +126,18 @@ internal static class WorkItemStreamConsumer
         {
             await foreach (P.WorkItem workItem in openStream(tokenSource.Token, ObserveMessage).ConfigureAwait(false))
             {
-                // Only the opening ping can start heartbeats for this stream.
-                if (!firstMessageObserved && sendHeartbeats is not null &&
+                if (!firstMessageObserved && heartbeats is null && sendHeartbeats is not null &&
                     workItem.HealthPing is { HeartbeatToken.Length: > 0, HeartbeatInterval: not null } ping)
                 {
+                    // The stream can fail right after the opening ping. Keep the retry counters until the next message.
+                    ArmSilentDisconnectTimer();
                     heartbeats = sendHeartbeats(ping, tokenSource.Token);
                 }
+                else
+                {
+                    ObserveMessage();
+                }
 
-                ObserveMessage();
                 onItem(workItem);
             }
         }

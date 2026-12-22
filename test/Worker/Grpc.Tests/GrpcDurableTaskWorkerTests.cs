@@ -918,6 +918,7 @@ public class GrpcDurableTaskWorkerTests
         GrpcDurableTaskWorkerOptions options = new();
         options.ConfigureForAzureManaged();
         options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        TimeSpan interval = TimeSpan.FromMilliseconds(50);
         TaskCompletionSource disconnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = Channel.CreateUnbounded<(string Token, CallOptions Options, TaskCompletionSource<object> Reply)>();
         ScriptedWorkerCallInvoker invoker = new(
@@ -926,7 +927,7 @@ public class GrpcDurableTaskWorkerTests
             {
                 if (read == 1)
                 {
-                    return OpeningPing($"stream-{stream}");
+                    return OpeningPing($"stream-{stream}", interval);
                 }
 
                 if (read == 2)
@@ -977,29 +978,43 @@ public class GrpcDurableTaskWorkerTests
                 }
             }
 
-            // 3. Drop the stream during a call. The next stream must use its own token.
+            // 3. Hold a call past the next tick. No other heartbeat should start.
+            var stalled = await calls.Reader.ReadAsync(timeout.Token);
+            Assert.Equal("stream-1", stalled.Token);
+            await Task.Delay(interval * 2, timeout.Token);
+            Assert.False(calls.Reader.TryPeek(out _));
+
+            // 4. Time out the call. The next heartbeat gets a full interval on the same stream.
+            DateTime beforeRetry = DateTime.UtcNow;
+            stalled.Reply.SetException(new RpcException(new Status(StatusCode.DeadlineExceeded, "Heartbeat timed out")));
             var pending = await calls.Reader.ReadAsync(timeout.Token);
+            DateTime afterRetry = DateTime.UtcNow;
             Assert.Equal("stream-1", pending.Token);
+            Assert.NotNull(pending.Options.Deadline);
+            Assert.InRange(pending.Options.Deadline.Value, beforeRetry + interval, afterRetry + interval);
             Assert.Contains(P.WorkerCapability.Heartbeat, invoker.LastWorkItemsRequest!.Capabilities);
             Assert.Contains(P.WorkerCapability.HistoryStreaming, invoker.LastWorkItemsRequest.Capabilities);
             Assert.Equal(1, invoker.GetWorkItemsCallCount);
+
+            // 5. Drop the stream during a call. The next stream must use its own token.
             disconnect.SetResult();
             var current = await calls.Reader.ReadAsync(timeout.Token);
             Assert.True(pending.Options.CancellationToken.IsCancellationRequested);
             Assert.Equal("stream-2", current.Token);
             Assert.Equal(2, invoker.GetWorkItemsCallCount);
 
-            // 4. Shut down with the new heartbeat still pending.
+            // 6. Shut down with the new heartbeat still pending.
             shutdown.Cancel();
             Assert.Equal(ProcessorExitReason.Shutdown, await processing.WaitAsync(timeout.Token));
             Assert.True(current.Options.CancellationToken.IsCancellationRequested);
 
-            // 5. Warn once per failure reason and keep the token out of logs.
+            // 7. Warn once per failure reason and keep the token out of logs.
             Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
             string[] warnings = entries.Where(e => e.EventId.Name == "WorkerHeartbeatFailed").Select(e => e.Message).ToArray();
-            Assert.Equal(2, warnings.Length);
+            Assert.Equal(3, warnings.Length);
             Assert.Contains("Rejected", warnings[0]);
             Assert.Contains("Unavailable", warnings[1]);
+            Assert.Contains("DeadlineExceeded", warnings[2]);
             Assert.All(warnings, message => Assert.DoesNotContain("stream-1", message));
         }
         finally
@@ -1009,12 +1024,12 @@ public class GrpcDurableTaskWorkerTests
         }
     }
 
-    static P.WorkItem OpeningPing(string token) => new()
+    static P.WorkItem OpeningPing(string token, TimeSpan interval) => new()
     {
         HealthPing = new P.HealthPing
         {
             HeartbeatToken = token,
-            HeartbeatInterval = Duration.FromTimeSpan(TimeSpan.FromMilliseconds(20)),
+            HeartbeatInterval = Duration.FromTimeSpan(interval),
         },
     };
 

@@ -152,8 +152,10 @@ internal static class WorkItemStreamConsumer
         {
             if (heartbeats is not null)
             {
-                // A server close can end the read without canceling the worker.
+                // Stop the read timer so cleanup can't turn a graceful close into a timeout.
                 timeoutSource.CancelAfter(Timeout.Infinite);
+
+                // Stop heartbeats when the server closes the stream but the worker keeps running.
                 tokenSource.Cancel();
                 try
                 {

@@ -30,7 +30,7 @@ static class TypeExtensions
     /// <param name="type">The type to get the durable task version for.</param>
     /// <returns>The durable task version.</returns>
     /// <remarks>
-    /// When the <see cref="DurableTaskAttribute.Version"/> declares multiple comma-separated versions, this
+    /// When <see cref="DurableTaskAttribute.Versions"/> declares multiple versions, this
     /// returns only the first declared version. Prefer <see cref="GetDurableTaskVersions"/> when all declared
     /// versions are needed (for example, when registering a type under every version it supports).
     /// </remarks>
@@ -39,35 +39,37 @@ static class TypeExtensions
         // IMPORTANT: This logic needs to be kept consistent with the source generator logic.
         Check.NotNull(type);
         IReadOnlyList<TaskVersion> versions = type.GetDurableTaskVersions();
-        return versions.Count > 0 ? versions[0] : default;
+        return versions[0];
     }
 
     /// <summary>
-    /// Gets every durable task version declared for a type via <see cref="DurableTaskAttribute.Version"/>.
+    /// Gets every durable task version declared for a type.
     /// </summary>
     /// <param name="type">The type to get the durable task versions for.</param>
     /// <returns>
-    /// The distinct (case-insensitive) set of declared versions in declaration order. An unversioned type
-    /// (no attribute, or an empty/unset <see cref="DurableTaskAttribute.Version"/>) yields a single
-    /// <see cref="TaskVersion.Unversioned"/> entry so callers can always register at least once.
+    /// The distinct (case-insensitive) set of declared versions in declaration order.
+    /// An unversioned type yields a single <see cref="TaskVersion.Unversioned"/> entry.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// Thrown when any comma-separated entry is whitespace-only. This mirrors the source generator's
-    /// <c>DURABLE3005</c> diagnostic so the reflection-based registration path fails closed for types whose
-    /// attribute the generator did not see.
+    /// Thrown when a version is whitespace-only or both version properties are non-empty.
     /// </exception>
     internal static IReadOnlyList<TaskVersion> GetDurableTaskVersions(this Type type)
     {
         // IMPORTANT: This logic needs to be kept consistent with the source generator logic.
         Check.NotNull(type);
-        if (Attribute.GetCustomAttribute(type, typeof(DurableTaskAttribute)) is not DurableTaskAttribute attr
-            || string.IsNullOrEmpty(attr.Version))
+        DurableTaskAttribute? attr = (DurableTaskAttribute?)Attribute.GetCustomAttribute(type, typeof(DurableTaskAttribute));
+        if (string.IsNullOrEmpty(attr?.Versions))
         {
-            return new[] { TaskVersion.Unversioned };
+            return new[] { new TaskVersion(attr?.Version) };
+        }
+
+        if (!string.IsNullOrEmpty(attr!.Version))
+        {
+            throw new ArgumentException("Specify either Version or Versions on [DurableTask], not both.", nameof(type));
         }
 
         List<TaskVersion> versions = new();
-        foreach (string segment in attr.Version!.Split(','))
+        foreach (string segment in attr.Versions!.Split(','))
         {
             if (segment.Length == 0)
             {
@@ -82,7 +84,7 @@ static class TypeExtensions
                 // source generator's DURABLE3005 diagnostic.
                 throw new ArgumentException(
                     "A [DurableTask] Version entry must not be whitespace-only. Provide non-empty version " +
-                    "values or omit the Version argument to declare an unversioned task.",
+                    "values or omit Versions to declare an unversioned task.",
                     nameof(type));
             }
 

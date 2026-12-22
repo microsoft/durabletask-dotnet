@@ -5,6 +5,14 @@
 trigger: none # only trigger is manual
 pr: none # only trigger is manual
 
+parameters:
+# When true, each package is published with NuGet trusted publishing using
+# eng/templates/nuget-trusted-publish.yml instead of the NuGet API key.
+- name: useEsrpNuGet
+  displayName: 'Publish to NuGet with trusted publishing'
+  type: boolean
+  default: false
+
 resources:
     repositories:
         - repository: 1es
@@ -105,14 +113,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Abstractions)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Abstractions.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Abstractions
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Abstractions)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Abstractions.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Client)
       - job: nugetRelease_Microsoft_DurableTask_Client
@@ -128,19 +141,24 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Client)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            # the packages to push pattern explicitly excludes:
-            # - 'Microsoft.DurableTask.Client.Grpc'
-            # - 'Microsoft.DurableTask.Client.OrchestrationServiceClientShim'
-            # - 'Microsoft.DurableTask.Client.AzureManaged.*'
-            # which are pushed by their respective jobs
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.OrchestrationServiceClientShim.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Client
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Client)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              # the packages to push pattern explicitly excludes:
+              # - 'Microsoft.DurableTask.Client.Grpc'
+              # - 'Microsoft.DurableTask.Client.OrchestrationServiceClientShim'
+              # - 'Microsoft.DurableTask.Client.AzureManaged.*'
+              # which are pushed by their respective jobs
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.OrchestrationServiceClientShim.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Client.Grpc)
       - job: nugetRelease_Microsoft_DurableTask_Client_Grpc
@@ -156,14 +174,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Client.Grpc)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Client.Grpc
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Client.Grpc)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Client.OrchestrationServiceClientShim)
       - job: nugetRelease_Microsoft_DurableTask_Client_OrchestrationServiceClientShim
@@ -179,14 +202,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Client.OrchestrationServiceClientShim)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.OrchestrationServiceClientShim.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Client.OrchestrationServiceClientShim
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Client.OrchestrationServiceClientShim)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.OrchestrationServiceClientShim.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Generators)
       - job: nugetRelease_Microsoft_DurableTask_Generators
@@ -202,14 +230,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Generators)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Generators.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Generators
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Generators)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Generators.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Analyzers)
       - job: nugetRelease_Microsoft_DurableTask_Analyzers
@@ -225,14 +258,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Analyzers)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Analyzers.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Analyzers
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Analyzers)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Analyzers.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Grpc)
       - job: nugetRelease_Microsoft_DurableTask_Grpc
@@ -248,14 +286,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Grpc)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Grpc
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Grpc)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Worker)
       - job: nugetRelease_Microsoft_DurableTask_Worker
@@ -271,15 +314,20 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Worker)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            # the packages to push pattern explicitly excludes 'Microsoft.DurableTask.Worker.Grpc' and 'Microsoft.DurableTask.Worker.AzureManaged', which are pushed by another job in this file
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.Grpc*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Worker
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Worker)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              # the packages to push pattern explicitly excludes 'Microsoft.DurableTask.Worker.Grpc' and 'Microsoft.DurableTask.Worker.AzureManaged', which are pushed by another job in this file
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.Grpc*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Worker.Grpc)
       - job: nugetRelease_Microsoft_DurableTask_Worker_Grpc
@@ -295,14 +343,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Worker.Grpc)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Worker.Grpc
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Worker.Grpc)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.Grpc.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Client.AzureManaged)
       - job: nugetRelease_Microsoft_DurableTask_Client_AzureManaged
@@ -318,14 +371,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Client.AzureManaged)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Client.AzureManaged
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Client.AzureManaged)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Client.AzureManaged.Sandboxes)
       - job: nugetRelease_Microsoft_DurableTask_Client_AzureManaged_Sandboxes
@@ -341,14 +399,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Client.AzureManaged.Sandboxes)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Client.AzureManaged.Sandboxes
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Client.AzureManaged.Sandboxes)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Client.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Worker.AzureManaged)
       - job: nugetRelease_Microsoft_DurableTask_Worker_AzureManaged
@@ -364,14 +427,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Worker.AzureManaged)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Worker.AzureManaged
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Worker.AzureManaged)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.Worker.AzureManaged.Sandboxes)
       - job: nugetRelease_Microsoft_DurableTask_Worker_AzureManaged_Sandboxes
@@ -387,14 +455,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Worker.AzureManaged.Sandboxes)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Worker.AzureManaged.Sandboxes
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Worker.AzureManaged.Sandboxes)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Worker.AzureManaged.Sandboxes.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.ScheduledTasks)
       - job: nugetRelease_Microsoft_DurableTask_ScheduledTasks
@@ -410,14 +483,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.ScheduledTasks)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.ScheduledTasks.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.ScheduledTasks
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.ScheduledTasks)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.ScheduledTasks.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.ExportHistory)
       - job: nugetRelease_Microsoft_DurableTask_ExportHistory
@@ -433,20 +511,27 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.ExportHistory)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.ExportHistory.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.ExportHistory
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.ExportHistory)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.ExportHistory.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # add it for Microsoft.DurableTask.Extensions.AzureBlobPayloads
       - job: nugetRelease_Microsoft_DurableTask_Extensions_AzureBlobPayloads
         displayName: NuGet Release (Microsoft.DurableTask.Extensions.AzureBlobPayloads)
-        dependsOn: nugetApproval
-        condition: succeeded('nugetApproval') # nuget packages need to be on ADO first
+        dependsOn:
+        - nugetApproval
+        - nugetRelease_Microsoft_DurableTask_LargePayloadPurge_Abstractions
+        condition: succeeded() # the Blob package depends on the new contract package, which must publish first
         templateContext:
           type: releaseJob
           isProduction: true
@@ -456,11 +541,47 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.Extensions.AzureBlobPayloads)'
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.Extensions.AzureBlobPayloads
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.Extensions.AzureBlobPayloads)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Extensions.AzureBlobPayloads.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+
+      # NuGet release (Microsoft.DurableTask.LargePayloadPurge.Abstractions)
+      - job: nugetRelease_Microsoft_DurableTask_LargePayloadPurge_Abstractions
+        displayName: NuGet Release (Microsoft.DurableTask.LargePayloadPurge.Abstractions)
+        dependsOn:
+        - nugetApproval
+        - nugetRelease_Microsoft_DurableTask_Abstractions
+        - nugetRelease_Microsoft_DurableTask_Client
+        condition: succeeded()
+        templateContext:
+          type: releaseJob
+          isProduction: true
           inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.Extensions.AzureBlobPayloads.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+          - input: pipelineArtifact
+            pipeline: officialPipeline
+            artifactName: drop
+            targetPath: $(System.DefaultWorkingDirectory)/drop
+        steps:
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.LargePayloadPurge.Abstractions
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.LargePayloadPurge.Abstractions)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.LargePayloadPurge.Abstractions.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg'
+              packageParentPath: $(System.DefaultWorkingDirectory)

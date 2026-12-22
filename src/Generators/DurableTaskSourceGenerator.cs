@@ -106,6 +106,14 @@ namespace Microsoft.DurableTask.Generators
             DiagnosticSeverity.Error,
             isEnabledByDefault: true);
 
+        static readonly DiagnosticDescriptor ConflictingTaskVersionsRule = new(
+            "DURABLE3006",
+            title: "Conflicting durable task version arguments",
+            messageFormat: "Specify either Version or Versions on [DurableTask] on '{0}', not both.",
+            category: "DurableTask.Design",
+            DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
         /// <inheritdoc/>
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
@@ -266,21 +274,31 @@ namespace Microsoft.DurableTask.Generators
 
             List<string> taskVersions = new();
             Location? taskVersionLocation = null;
-            bool hasWhitespaceVersion = false;
-
-            // Read the optional named "Version = ..." argument off the [DurableTask] attribute itself.
-            // The value may be a single version ("v1") or a comma-separated list ("v1,v2"). Each entry is
-            // trimmed; truly-empty entries (e.g. a trailing comma) are skipped and duplicates are coalesced.
-            // Whitespace-only entries are flagged so DURABLE3005 fails the build below, and the offending
-            // value is not emitted into generated code.
-            AttributeArgumentSyntax? versionArg = attribute.ArgumentList?.Arguments
-                .FirstOrDefault(arg => arg.NameEquals is { Name.Identifier.ValueText: "Version" });
-            if (versionArg is not null
-                && context.SemanticModel.GetConstantValue(versionArg.Expression).Value is string version
-                && version.Length > 0)
+            DiagnosticDescriptor? versionError = null;
+            string? version = ReadVersionArgument("Version", out Location? versionLocation);
+            string? versions = kind == DurableTaskKind.Entity ? null : ReadVersionArgument("Versions", out taskVersionLocation);
+            if (string.IsNullOrEmpty(versions))
             {
-                taskVersionLocation = versionArg.GetLocation();
-                foreach (string segment in version.Split(','))
+                taskVersionLocation = versionLocation;
+                if (!string.IsNullOrEmpty(version))
+                {
+                    if (string.IsNullOrWhiteSpace(version))
+                    {
+                        versionError = WhitespaceTaskVersionRule;
+                    }
+                    else
+                    {
+                        taskVersions.Add(version!);
+                    }
+                }
+            }
+            else if (!string.IsNullOrEmpty(version))
+            {
+                versionError = ConflictingTaskVersionsRule;
+            }
+            else
+            {
+                foreach (string segment in versions!.Split(','))
                 {
                     if (segment.Length == 0)
                     {
@@ -290,7 +308,7 @@ namespace Microsoft.DurableTask.Generators
                     string trimmed = segment.Trim();
                     if (trimmed.Length == 0)
                     {
-                        hasWhitespaceVersion = true;
+                        versionError = WhitespaceTaskVersionRule;
                         continue;
                     }
 
@@ -301,7 +319,15 @@ namespace Microsoft.DurableTask.Generators
                 }
             }
 
-            return new DurableTaskTypeInfo(className, classNamespace, taskName, inputType, outputType, kind, taskVersions, taskNameLocation, taskVersionLocation, hasWhitespaceVersion);
+            return new DurableTaskTypeInfo(className, classNamespace, taskName, inputType, outputType, kind, taskVersions, taskNameLocation, taskVersionLocation, versionError);
+
+            string? ReadVersionArgument(string name, out Location? location)
+            {
+                AttributeArgumentSyntax? argument = attribute.ArgumentList?.Arguments
+                    .FirstOrDefault(arg => arg.NameEquals?.Name.Identifier.ValueText == name);
+                location = argument?.GetLocation();
+                return argument is null ? null : context.SemanticModel.GetConstantValue(argument.Expression).Value as string;
+            }
         }
 
         static DurableEventTypeInfo? GetDurableEventTypeInfo(GeneratorSyntaxContext context)
@@ -423,14 +449,14 @@ namespace Microsoft.DurableTask.Generators
             List<DurableTaskTypeInfo> entities = new();
 
             IEnumerable<DurableTaskTypeInfo> validTasks = allTasks
-                .Where(task => IsValidCSharpIdentifier(task.TaskName));
+                .Where(task => IsValidCSharpIdentifier(task.TaskName) && task.VersionError is null);
 
             // Surface whitespace-only [DurableTask] Version arguments as an error before we partition by name+version.
-            foreach (DurableTaskTypeInfo task in allTasks.Where(t => t.HasWhitespaceVersion))
+            foreach (DurableTaskTypeInfo task in allTasks.Where(t => t.VersionError is not null))
             {
                 Location location = task.TaskVersionLocation ?? task.TaskNameLocation ?? Location.None;
                 context.ReportDiagnostic(Diagnostic.Create(
-                    WhitespaceTaskVersionRule,
+                    task.VersionError!,
                     location,
                     task.TaskName));
             }
@@ -882,20 +908,19 @@ namespace {targetNamespace}
 
         static string ToCSharpStringLiteral(string value) => SymbolDisplay.FormatLiteral(value, quote: true);
 
-        // Builds a runtime guard, emitted into a multi-version call helper, that rejects a caller-supplied
-        // version not declared on the task. The condition compares against each declared version literal so
-        // the wire only ever carries a version the task advertises.
         static string BuildDeclaredVersionGuard(DurableTaskTypeInfo task, string callKind)
         {
             string condition = string.Join(
-                " || ", task.TaskVersions.Select(v => $"version == {ToCSharpStringLiteral(v)}"));
-            string declaredVersions = string.Join(", ", task.TaskVersions);
+                " || ", task.TaskVersions.Select(v => $"string.Equals(effectiveVersion, {ToCSharpStringLiteral(v)}, StringComparison.OrdinalIgnoreCase)"));
+            string messageSuffix = ToCSharpStringLiteral(
+                $"' is not a declared version of {callKind} '{task.TaskName}'. Declared versions: {string.Join(", ", task.TaskVersions)}.");
             return $@"
+            string effectiveVersion = options?.Version?.Version ?? version;
             if (!({condition}))
             {{
                 throw new ArgumentException(
-                    ""Version '"" + version + ""' is not a declared version of {callKind} '{task.TaskName}'. Declared versions: {declaredVersions}."",
-                    nameof(version));
+                    ""Version '"" + effectiveVersion + {messageSuffix},
+                    options?.Version is null ? nameof(version) : nameof(options));
             }}
 ";
         }
@@ -932,10 +957,10 @@ namespace {targetNamespace}
             string versionRemarks;
             if (multiVersion)
             {
-                string declaredVersions = string.Join(", ", orchestrator.TaskVersions);
+                string declaredVersions = System.Security.SecurityElement.Escape(string.Join(", ", orchestrator.TaskVersions))!;
                 optionsExpression = "ApplyGeneratedVersion(options, version)";
                 versionRemarks = $@"
-        /// <remarks>Stamps the supplied <paramref name=""version""/> on the started instance; it must be one of the declared versions: {declaredVersions}. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
+        /// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: {declaredVersions}.</remarks>
         /// <param name=""version"">The declared task version to stamp on the call. Must be one of: {declaredVersions}.</param>";
             }
             else if (applyGeneratedVersion)
@@ -981,10 +1006,10 @@ namespace {targetNamespace}
             string versionRemarks;
             if (multiVersion)
             {
-                string declaredVersions = string.Join(", ", orchestrator.TaskVersions);
+                string declaredVersions = System.Security.SecurityElement.Escape(string.Join(", ", orchestrator.TaskVersions))!;
                 optionsExpression = "ApplyGeneratedVersion(options, version)";
                 versionRemarks = $@"
-        /// <remarks>Stamps the supplied <paramref name=""version""/> on the sub-orchestration; it must be one of the declared versions: {declaredVersions}. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
+        /// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: {declaredVersions}.</remarks>
         /// <param name=""version"">The declared task version to stamp on the call. Must be one of: {declaredVersions}.</param>";
             }
             else if (applyGeneratedVersion)
@@ -1105,10 +1130,10 @@ namespace {targetNamespace}
             string versionRemarks;
             if (multiVersion)
             {
-                string declaredVersions = string.Join(", ", activity.TaskVersions);
+                string declaredVersions = System.Security.SecurityElement.Escape(string.Join(", ", activity.TaskVersions))!;
                 optionsExpression = "ApplyGeneratedActivityVersion(options, version)";
                 versionRemarks = $@"
-        /// <remarks>Stamps the supplied <paramref name=""version""/> on the activity call; it must be one of the declared versions: {declaredVersions}. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
+        /// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: {declaredVersions}.</remarks>
         /// <param name=""version"">The declared task version to stamp on the call. Must be one of: {declaredVersions}.</param>";
             }
             else if (applyGeneratedVersion)
@@ -1197,10 +1222,6 @@ namespace {targetNamespace}
             string inputType = activity.GetInputTypeForNamespace(targetNamespace);
             string outputType = activity.GetOutputTypeForNamespace(targetNamespace);
             string inputParameter = inputType + " input";
-            if (inputType.EndsWith("?", StringComparison.Ordinal))
-            {
-                inputParameter += " = default";
-            }
 
             string simplifiedActivityTypeName = SimplifyTypeName(activity.TypeName, targetNamespace);
             // GeneratedActivityContext is a generated class that we use for each generated activity trigger definition.
@@ -1309,7 +1330,7 @@ namespace {targetNamespace}
                 IReadOnlyList<string> taskVersions,
                 Location? taskNameLocation = null,
                 Location? taskVersionLocation = null,
-                bool hasWhitespaceVersion = false)
+                DiagnosticDescriptor? versionError = null)
             {
                 this.TypeName = taskType;
                 this.Namespace = taskNamespace;
@@ -1318,7 +1339,7 @@ namespace {targetNamespace}
                 this.TaskVersions = taskVersions;
                 this.TaskNameLocation = taskNameLocation;
                 this.TaskVersionLocation = taskVersionLocation;
-                this.HasWhitespaceVersion = hasWhitespaceVersion;
+                this.VersionError = versionError;
                 this.InputTypeSymbol = inputType;
                 this.OutputTypeSymbol = outputType;
             }
@@ -1340,7 +1361,7 @@ namespace {targetNamespace}
             public DurableTaskKind Kind { get; }
             public Location? TaskNameLocation { get; }
             public Location? TaskVersionLocation { get; }
-            public bool HasWhitespaceVersion { get; }
+            public DiagnosticDescriptor? VersionError { get; }
             ITypeSymbol? InputTypeSymbol { get; }
             ITypeSymbol? OutputTypeSymbol { get; }
 

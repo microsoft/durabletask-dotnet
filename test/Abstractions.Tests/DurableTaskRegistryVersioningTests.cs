@@ -261,17 +261,22 @@ public class DurableTaskRegistryVersioningTests
     }
 
     [Fact]
-    public void AddOrchestrator_MultiVersionAttribute_CollidingVersionWithExistingRegistration_Throws()
+    public void MultiVersionRegistration_CollisionLeavesRegistryUnchanged()
     {
-        // Arrange — "v2" is shared between the multi-version class and the single-version class.
+        // Arrange
         DurableTaskRegistry registry = new();
         registry.AddOrchestrator("MultiVersionWorkflow", new TaskVersion("v2"), () => Mock.Of<ITaskOrchestrator>());
+        registry.AddActivity("MultiVersionActivity", new TaskVersion("v2"), () => Mock.Of<ITaskActivity>());
 
         // Act
-        Action act = () => registry.AddOrchestrator<MultiVersionWorkflow>();
+        Action addOrchestrator = () => registry.AddOrchestrator<MultiVersionWorkflow>();
+        Action addActivity = () => registry.AddActivity<MultiVersionActivity>();
 
         // Assert
-        act.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
+        addOrchestrator.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
+        addActivity.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
+        registry.OrchestratorsByVersion.Keys.Should().ContainSingle().Which.Version.Should().Be("v2");
+        registry.ActivitiesByVersion.Keys.Should().ContainSingle().Which.Version.Should().Be("v2");
     }
 
     [DurableTask("ShippingWorkflow", Version = "v1")]
@@ -356,14 +361,14 @@ public class DurableTaskRegistryVersioningTests
             => Task.FromResult(this.marker);
     }
 
-    [DurableTask("MultiVersionWorkflow", Version = "v1,v2")]
+    [DurableTask("MultiVersionWorkflow", Versions = "v1,v2")]
     sealed class MultiVersionWorkflow : TaskOrchestrator<string, string>
     {
         public override Task<string> RunAsync(TaskOrchestrationContext context, string input)
             => Task.FromResult(input);
     }
 
-    [DurableTask("MultiVersionActivity", Version = "v1,v2")]
+    [DurableTask("MultiVersionActivity", Versions = "v1,v2")]
     sealed class MultiVersionActivity : TaskActivity<string, string>
     {
         public override Task<string> RunAsync(TaskActivityContext context, string input)

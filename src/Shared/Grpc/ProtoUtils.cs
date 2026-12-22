@@ -335,11 +335,7 @@ static class ProtoUtils
                 ActivitySpanId clientSpanId = ActivitySpanId.CreateRandom();
                 ActivityContext clientActivityContext = new(orchestrationActivity.TraceId, clientSpanId, orchestrationActivity.ActivityTraceFlags, orchestrationActivity.TraceStateString);
 
-                return new P.TraceContext
-                {
-                    TraceParent = $"00-{clientActivityContext.TraceId}-{clientActivityContext.SpanId}-0{clientActivityContext.TraceFlags:d}",
-                    TraceState = clientActivityContext.TraceState,
-                };
+                return ProtoUtils.CreateTraceContext(clientActivityContext);
             }
 
             switch (action.OrchestratorActionType)
@@ -446,29 +442,6 @@ static class ProtoUtils
 
                     break;
                 case OrchestratorActionType.OrchestrationComplete:
-
-                    if (entityConversionState is not null)
-                    {
-                        // as a precaution, unlock any entities that were not unlocked for some reason, before
-                        // completing the orchestration.
-                        foreach ((string target, string criticalSectionId) in entityConversionState.ResetObligations())
-                        {
-                            response.Actions.Add(new P.OrchestratorAction
-                            {
-                                Id = action.Id,
-                                SendEntityMessage = new P.SendEntityMessageAction
-                                {
-                                    EntityUnlockSent = new P.EntityUnlockSentEvent
-                                    {
-                                        CriticalSectionId = criticalSectionId,
-                                        TargetInstanceId = target,
-                                        ParentInstanceId = entityConversionState.CurrentInstance?.InstanceId,
-                                    },
-                                },
-                            });
-                        }
-                    }
-
                     var completeAction = (OrchestrationCompleteOrchestratorAction)action;
                     protoAction.CompleteOrchestration = new P.CompleteOrchestrationAction
                     {
@@ -495,9 +468,28 @@ static class ProtoUtils
             }
 
             response.Actions.Add(protoAction);
+            if (protoAction.CompleteOrchestration is not null)
+            {
+                entityConversionState?.InsertMissingUnlocks(response, protoAction);
+            }
         }
 
         return response;
+    }
+
+    /// <summary>
+    /// Creates a protobuf trace context from an activity context.
+    /// </summary>
+    /// <param name="activityContext">The activity context to convert.</param>
+    /// <returns>The corresponding protobuf trace context.</returns>
+    internal static P.TraceContext CreateTraceContext(ActivityContext activityContext)
+    {
+        return new()
+        {
+            TraceParent =
+                $"00-{activityContext.TraceId}-{activityContext.SpanId}-0{activityContext.TraceFlags:d}",
+            TraceState = activityContext.TraceState,
+        };
     }
 
     /// <summary>
@@ -802,6 +794,9 @@ static class ProtoUtils
                     Input = operationAction.StartNewOrchestration.Input,
                     InstanceId = operationAction.StartNewOrchestration.InstanceId,
                     Version = operationAction.StartNewOrchestration.Version,
+                    Tags = operationAction.StartNewOrchestration.Tags.Count > 0
+                        ? new Dictionary<string, string>(operationAction.StartNewOrchestration.Tags, StringComparer.Ordinal)
+                        : null,
                     ScheduledStartTime = operationAction.StartNewOrchestration.ScheduledTime?.ToDateTime(),
                     RequestTime = operationAction.StartNewOrchestration.RequestTime?.ToDateTimeOffset(),
                     ParentTraceContext = operationAction.StartNewOrchestration.ParentTraceContext != null ?
@@ -868,6 +863,14 @@ static class ProtoUtils
                         }
                     : null,
                 };
+                if (startNewOrchestrationAction.Tags != null)
+                {
+                    foreach (KeyValuePair<string, string> tag in startNewOrchestrationAction.Tags)
+                    {
+                        action.StartNewOrchestration.Tags[tag.Key] = tag.Value;
+                    }
+                }
+
                 break;
         }
 
@@ -1278,6 +1281,32 @@ static class ProtoUtils
             }
 
             this.unlockObligations?.Remove(target);
+        }
+
+        /// <summary>
+        /// Inserts any outstanding entity releases before a terminal completion.
+        /// </summary>
+        /// <param name="response">The response containing the completion.</param>
+        /// <param name="completionAction">The completion action already added to the response.</param>
+        public void InsertMissingUnlocks(P.OrchestratorResponse response, P.OrchestratorAction completionAction)
+        {
+            int index = response.Actions.IndexOf(completionAction);
+            foreach ((string target, string criticalSectionId) in this.ResetObligations())
+            {
+                response.Actions.Insert(index++, new P.OrchestratorAction
+                {
+                    Id = completionAction.Id,
+                    SendEntityMessage = new P.SendEntityMessageAction
+                    {
+                        EntityUnlockSent = new P.EntityUnlockSentEvent
+                        {
+                            CriticalSectionId = criticalSectionId,
+                            TargetInstanceId = target,
+                            ParentInstanceId = this.CurrentInstance?.InstanceId,
+                        },
+                    },
+                });
+            }
         }
 
         /// <summary>

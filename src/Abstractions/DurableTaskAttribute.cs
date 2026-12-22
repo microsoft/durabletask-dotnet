@@ -34,7 +34,7 @@ public sealed class DurableTaskAttribute : Attribute
     public TaskName Name { get; }
 
     /// <summary>
-    /// Gets or sets the version(s) of the durable task. Multiple classes may declare the same
+    /// Gets or sets the literal version of the durable task. Multiple classes may declare the same
     /// <see cref="Name"/> as long as each declares a unique <see cref="Version"/>.
     /// </summary>
     /// <remarks>
@@ -44,15 +44,18 @@ public sealed class DurableTaskAttribute : Attribute
     /// <c>DURABLE3005</c> and at registration time by the <see cref="TaskVersion"/> constructor.
     /// </para>
     /// <para>
-    /// A single class may declare multiple versions by supplying a comma-separated list (for example
-    /// <c>"v1,v2"</c>). Each listed version is plumbed through exactly as a single version is: the type is
-    /// registered under every declared version, and the source generator emits version-aware call helpers
-    /// for them. Empty entries (such as a trailing comma) are ignored, whitespace-only entries are rejected,
-    /// and duplicate entries are coalesced (case-insensitive).
-    /// </para>
-    /// <para>
     /// Entities ignore this property.
     /// </para>
     /// </remarks>
     public string? Version { get; set; }
+
+    /// <summary>
+    /// Gets or sets the comma-separated versions under which to register the durable task.
+    /// </summary>
+    /// <remarks>
+    /// Do not combine a non-empty list with a non-empty <see cref="Version"/>.
+    /// Entries are trimmed, empty entries are ignored, whitespace-only entries are rejected,
+    /// and duplicates are coalesced case-insensitively. Entities ignore this property.
+    /// </remarks>
+    public string? Versions { get; set; }
 }

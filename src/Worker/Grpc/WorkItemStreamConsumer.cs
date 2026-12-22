@@ -18,6 +18,9 @@ internal enum WorkItemStreamOutcome
 
     /// <summary>The stream completed without exception (e.g. server-initiated graceful close).</summary>
     GracefulDrain,
+
+    /// <summary>The worker stopped reading because it could not confirm that a work item was abandoned.</summary>
+    SettlementFailure,
 }
 
 /// <summary>Result of consuming a work-item stream.</summary>
@@ -41,11 +44,11 @@ internal static class WorkItemStreamConsumer
     static readonly TimeSpan MaxSupportedCancelAfterTimeout = TimeSpan.FromMilliseconds(int.MaxValue - 1d);
 
     /// <summary>
-    /// Consume a work-item stream until shutdown, silent disconnect, or graceful drain.
+    /// Consume a work-item stream until shutdown, disconnect, graceful drain, or settlement recovery.
     /// </summary>
     /// <param name="openStream">
-    /// Factory that opens the stream with the supplied linked-cancellation token. Production passes
-    /// <c>ct => stream.ResponseStream.ReadAllAsync(ct)</c>; tests pass arbitrary fakes.
+    /// Factory that opens the stream with linked cancellation and a receipt callback. The callback
+    /// records real deliveries handled without yielding them; yielded items are observed automatically.
     /// </param>
     /// <param name="silentDisconnectTimeout">
     /// How long to wait between successive items (or health pings) before treating the stream as
@@ -60,13 +63,24 @@ internal static class WorkItemStreamConsumer
     /// reset retry counters that should only count consecutive transport failures.
     /// </param>
     /// <param name="cancellation">Outer worker cancellation token.</param>
+    /// <param name="onSilentDisconnectTimerArmed">
+    /// Test-only observability hook invoked synchronously every time the silent-disconnect timer is
+    /// (re-)armed -- once before the read loop starts, and once per item, immediately before that
+    /// item is dispatched. Always <see langword="null"/> in production; lets tests prove the
+    /// per-item reset actually happens (and in what order relative to dispatch) without depending on
+    /// real elapsed time. Never invoked when <paramref name="silentDisconnectTimeout"/> disables
+    /// detection.
+    /// </param>
+    /// <param name="recovery">When enabled, arbitrates heartbeat timeout and settlement recovery for this stream.</param>
     /// <returns>The classified outcome plus whether any message was observed.</returns>
     public static async Task<WorkItemStreamResult> ConsumeAsync(
-        Func<CancellationToken, IAsyncEnumerable<P.WorkItem>> openStream,
+        Func<CancellationToken, Action, IAsyncEnumerable<P.WorkItem>> openStream,
         TimeSpan silentDisconnectTimeout,
         Action<P.WorkItem> onItem,
         Action? onFirstMessage,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        Action? onSilentDisconnectTimerArmed = null,
+        WorkItemStreamRecovery? recovery = null)
     {
         bool silentDisconnectEnabled = silentDisconnectTimeout > TimeSpan.Zero;
 
@@ -79,50 +93,50 @@ internal static class WorkItemStreamConsumer
             if (silentDisconnectEnabled)
             {
                 timeoutSource.CancelAfter(effectiveTimeout);
+                onSilentDisconnectTimerArmed?.Invoke();
             }
         }
+
+        // Ignore heartbeat timeouts during a drain. Cancelling the read would close the stream early.
+        using CancellationTokenRegistration heartbeatRegistration = recovery != null && silentDisconnectEnabled
+            ? timeoutSource.Token.Register(recovery.OnSilentDisconnect)
+            : default;
+        CancellationToken readCancellation = recovery?.ReadCancellation ?? timeoutSource.Token;
+        using CancellationTokenSource tokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellation, readCancellation);
 
         // Arm once before reading so the initial gap before the first message is also bounded.
         ArmSilentDisconnectTimer();
 
-        using CancellationTokenSource tokenSource = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellation, timeoutSource.Token);
-
         bool firstMessageObserved = false;
+
+        void ObserveMessage()
+        {
+            ArmSilentDisconnectTimer();
+
+            if (!firstMessageObserved)
+            {
+                firstMessageObserved = true;
+                onFirstMessage?.Invoke();
+            }
+        }
 
         try
         {
-            await foreach (P.WorkItem workItem in openStream(tokenSource.Token).ConfigureAwait(false))
+            await foreach (P.WorkItem workItem in openStream(tokenSource.Token, ObserveMessage).ConfigureAwait(false))
             {
-                ArmSilentDisconnectTimer();
-
-                if (!firstMessageObserved)
-                {
-                    firstMessageObserved = true;
-                    onFirstMessage?.Invoke();
-                }
-
+                ObserveMessage();
                 onItem(workItem);
             }
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (OperationCanceledException) when (tokenSource.IsCancellationRequested)
         {
-            // Worker is shutting down.
-        }
-        catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested)
-        {
-            // Silent-disconnect timer fired and grpc-dotnet surfaced cancellation as OCE
-            // (when GrpcChannelOptions.ThrowOperationCanceledOnCancellation == true).
+            // Classify the local cancellation below.
         }
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled
-            && timeoutSource.IsCancellationRequested
+            && tokenSource.IsCancellationRequested
             && !cancellation.IsCancellationRequested)
         {
-            // Silent-disconnect timer fired mid-MoveNext. By default
-            // (GrpcChannelOptions.ThrowOperationCanceledOnCancellation == false), grpc-dotnet
-            // surfaces the linked cancellation as RpcException(Cancelled) rather than OCE.
-            // Without this catch the exception would propagate past the silent-disconnect
-            // branch and the recreate path would never fire.
+            // grpc-dotnet surfaces local read cancellation as Cancelled by default.
         }
 
         if (cancellation.IsCancellationRequested)
@@ -130,9 +144,11 @@ internal static class WorkItemStreamConsumer
             return new WorkItemStreamResult(WorkItemStreamOutcome.Shutdown, firstMessageObserved);
         }
 
-        if (timeoutSource.IsCancellationRequested)
+        if (readCancellation.IsCancellationRequested)
         {
-            return new WorkItemStreamResult(WorkItemStreamOutcome.SilentDisconnect, firstMessageObserved);
+            return new WorkItemStreamResult(
+                recovery?.IsDraining == true ? WorkItemStreamOutcome.SettlementFailure : WorkItemStreamOutcome.SilentDisconnect,
+                firstMessageObserved);
         }
 
         return new WorkItemStreamResult(WorkItemStreamOutcome.GracefulDrain, firstMessageObserved);

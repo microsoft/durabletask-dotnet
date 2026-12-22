@@ -222,6 +222,11 @@ public static class DurableTaskWorkerBuilderExtensions
     /// Only use this method when all task types referenced by orchestrations are guaranteed to be
     /// registered with at least one connected worker.
     /// </para>
+    /// <para>
+    /// With <see cref="VersionMatchStrategy.CurrentOrOlder"/>, names that have no eligible registered
+    /// version are omitted. If a non-empty registry would produce no filters, configuration fails
+    /// rather than disabling filtering. Set a compatible worker version or register an eligible task.
+    /// </para>
     /// </remarks>
     public static IDurableTaskWorkerBuilder UseWorkItemFilters(this IDurableTaskWorkerBuilder builder)
     {

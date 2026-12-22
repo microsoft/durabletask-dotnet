@@ -115,7 +115,7 @@ internal static DurableTaskRegistry AddAllGeneratedTasks(this DurableTaskRegistr
 using System.Threading.Tasks;
 using Microsoft.DurableTask;
 
-[DurableTask(""InvoiceWorkflow"", Version = ""v1,v2"")]
+[DurableTask(""InvoiceWorkflow"", Versions = ""v1,v2"")]
 class InvoiceWorkflow : TaskOrchestrator<int, string>
 {
     public override Task<string> RunAsync(TaskOrchestrationContext context, int input) => Task.FromResult(string.Empty);
@@ -127,17 +127,18 @@ class InvoiceWorkflow : TaskOrchestrator<int, string>
 /// <summary>
 /// Schedules a new instance of the <see cref=""InvoiceWorkflow""/> orchestrator.
 /// </summary>
-/// <remarks>Stamps the supplied <paramref name=""version""/> on the started instance; it must be one of the declared versions: v1, v2. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
+/// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: v1, v2.</remarks>
 /// <param name=""version"">The declared task version to stamp on the call. Must be one of: v1, v2.</param>
 /// <inheritdoc cref=""IOrchestrationSubmitter.ScheduleNewOrchestrationInstanceAsync""/>
 public static Task<string> ScheduleNewInvoiceWorkflowInstanceAsync(
     this IOrchestrationSubmitter client, int input, string version, StartOrchestrationOptions? options = null)
 {
-    if (!(version == ""v1"" || version == ""v2""))
+    string effectiveVersion = options?.Version?.Version ?? version;
+    if (!(string.Equals(effectiveVersion, ""v1"", StringComparison.OrdinalIgnoreCase) || string.Equals(effectiveVersion, ""v2"", StringComparison.OrdinalIgnoreCase)))
     {
         throw new ArgumentException(
-            ""Version '"" + version + ""' is not a declared version of orchestration 'InvoiceWorkflow'. Declared versions: v1, v2."",
-            nameof(version));
+            ""Version '"" + effectiveVersion + ""' is not a declared version of orchestration 'InvoiceWorkflow'. Declared versions: v1, v2."",
+            options?.Version is null ? nameof(version) : nameof(options));
     }
 
     return client.ScheduleNewOrchestrationInstanceAsync(""InvoiceWorkflow"", input, ApplyGeneratedVersion(options, version));
@@ -146,17 +147,18 @@ public static Task<string> ScheduleNewInvoiceWorkflowInstanceAsync(
 /// <summary>
 /// Calls the <see cref=""InvoiceWorkflow""/> sub-orchestrator.
 /// </summary>
-/// <remarks>Stamps the supplied <paramref name=""version""/> on the sub-orchestration; it must be one of the declared versions: v1, v2. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
+/// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: v1, v2.</remarks>
 /// <param name=""version"">The declared task version to stamp on the call. Must be one of: v1, v2.</param>
 /// <inheritdoc cref=""TaskOrchestrationContext.CallSubOrchestratorAsync(TaskName, object?, TaskOptions?)""/>
 public static Task<string> CallInvoiceWorkflowAsync(
     this TaskOrchestrationContext context, int input, string version, TaskOptions? options = null)
 {
-    if (!(version == ""v1"" || version == ""v2""))
+    string effectiveVersion = options?.Version?.Version ?? version;
+    if (!(string.Equals(effectiveVersion, ""v1"", StringComparison.OrdinalIgnoreCase) || string.Equals(effectiveVersion, ""v2"", StringComparison.OrdinalIgnoreCase)))
     {
         throw new ArgumentException(
-            ""Version '"" + version + ""' is not a declared version of orchestration 'InvoiceWorkflow'. Declared versions: v1, v2."",
-            nameof(version));
+            ""Version '"" + effectiveVersion + ""' is not a declared version of orchestration 'InvoiceWorkflow'. Declared versions: v1, v2."",
+            options?.Version is null ? nameof(version) : nameof(options));
     }
 
     return context.CallSubOrchestratorAsync<string>(""InvoiceWorkflow"", input, ApplyGeneratedVersion(options, version));

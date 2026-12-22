@@ -16,13 +16,13 @@ public class VersionedActivityTests
     const string GeneratedFileName = $"{GeneratedClassName}.cs";
 
     [Fact]
-    public Task Standalone_SingleVersionedActivity_GeneratesUnsuffixedHelper()
+    public Task Standalone_LiteralVersionedActivity_PreservesCommasAndWhitespace()
     {
         string code = @"
 using System.Threading.Tasks;
 using Microsoft.DurableTask;
 
-[DurableTask(""InvoiceActivity"", Version = ""v1"")]
+[DurableTask(""InvoiceActivity"", Version = "" v1,v2 "")]
 class InvoiceActivity : TaskActivity<int, string>
 {
     public override Task<string> RunAsync(TaskActivityContext context, int input) => Task.FromResult(string.Empty);
@@ -34,11 +34,11 @@ class InvoiceActivity : TaskActivity<int, string>
 /// <summary>
 /// Calls the <see cref=""InvoiceActivity""/> activity.
 /// </summary>
-/// <remarks>Stamps version <c>v1</c> on the activity call. A non-null <paramref name=""options""/>.Version overrides this baked version.</remarks>
+/// <remarks>Stamps version <c> v1,v2 </c> on the activity call. A non-null <paramref name=""options""/>.Version overrides this baked version.</remarks>
 /// <inheritdoc cref=""TaskOrchestrationContext.CallActivityAsync(TaskName, object?, TaskOptions?)""/>
 public static Task<string> CallInvoiceActivityAsync(this TaskOrchestrationContext ctx, int input, TaskOptions? options = null)
 {
-    return ctx.CallActivityAsync<string>(""InvoiceActivity"", input, ApplyGeneratedActivityVersion(options, ""v1""));
+    return ctx.CallActivityAsync<string>(""InvoiceActivity"", input, ApplyGeneratedActivityVersion(options, "" v1,v2 ""));
 }
 
 static TaskOptions? ApplyGeneratedActivityVersion(TaskOptions? options, string version)
@@ -78,10 +78,10 @@ internal static DurableTaskRegistry AddAllGeneratedTasks(this DurableTaskRegistr
 using System.Threading.Tasks;
 using Microsoft.DurableTask;
 
-[DurableTask(""ProcessInvoice"", Version = ""v1,v2"")]
-class ProcessInvoice : TaskActivity<int, string>
+[DurableTask(""ProcessInvoice"", Versions = ""v1,v2\""&"")]
+class ProcessInvoice : TaskActivity<int?, string>
 {
-    public override Task<string> RunAsync(TaskActivityContext context, int input) => Task.FromResult(string.Empty);
+    public override Task<string> RunAsync(TaskActivityContext context, int? input) => Task.FromResult(string.Empty);
 }";
 
         string expectedOutput = TestHelpers.WrapAndFormat(
@@ -90,16 +90,17 @@ class ProcessInvoice : TaskActivity<int, string>
 /// <summary>
 /// Calls the <see cref=""ProcessInvoice""/> activity.
 /// </summary>
-/// <remarks>Stamps the supplied <paramref name=""version""/> on the activity call; it must be one of the declared versions: v1, v2. A non-null <paramref name=""options""/>.Version overrides it.</remarks>
-/// <param name=""version"">The declared task version to stamp on the call. Must be one of: v1, v2.</param>
+/// <remarks>Stamps the supplied <paramref name=""version""/> or the version in <paramref name=""options""/> if set. The effective version must be one of: v1, v2&quot;&amp;.</remarks>
+/// <param name=""version"">The declared task version to stamp on the call. Must be one of: v1, v2&quot;&amp;.</param>
 /// <inheritdoc cref=""TaskOrchestrationContext.CallActivityAsync(TaskName, object?, TaskOptions?)""/>
-public static Task<string> CallProcessInvoiceAsync(this TaskOrchestrationContext ctx, int input, string version, TaskOptions? options = null)
+public static Task<string> CallProcessInvoiceAsync(this TaskOrchestrationContext ctx, int? input, string version, TaskOptions? options = null)
 {
-    if (!(version == ""v1"" || version == ""v2""))
+    string effectiveVersion = options?.Version?.Version ?? version;
+    if (!(string.Equals(effectiveVersion, ""v1"", StringComparison.OrdinalIgnoreCase) || string.Equals(effectiveVersion, ""v2\""&"", StringComparison.OrdinalIgnoreCase)))
     {
         throw new ArgumentException(
-            ""Version '"" + version + ""' is not a declared version of activity 'ProcessInvoice'. Declared versions: v1, v2."",
-            nameof(version));
+            ""Version '"" + effectiveVersion + ""' is not a declared version of activity 'ProcessInvoice'. Declared versions: v1, v2\""&."",
+            options?.Version is null ? nameof(version) : nameof(options));
     }
 
     return ctx.CallActivityAsync<string>(""ProcessInvoice"", input, ApplyGeneratedActivityVersion(options, version));

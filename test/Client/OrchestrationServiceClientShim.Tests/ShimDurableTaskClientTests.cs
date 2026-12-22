@@ -301,6 +301,161 @@ public class ShimDurableTaskClientTests
     }
 
     [Fact]
+    public async Task WaitForInstanceStart_MultiplePendingPolls_EventuallyReturnsTerminalMetadata()
+    {
+        // arrange
+        DateTimeOffset start = DateTimeOffset.UtcNow;
+        OrchestrationInstance instance = new()
+        {
+            InstanceId = Guid.NewGuid().ToString(),
+            ExecutionId = Guid.NewGuid().ToString(),
+        };
+
+        Core.OrchestrationState pending1 = CreateState("input", start: start);
+        pending1.OrchestrationInstance = instance;
+        pending1.OrchestrationStatus = Core.OrchestrationStatus.Pending;
+        Core.OrchestrationState pending2 = CreateState("input", start: start);
+        pending2.OrchestrationInstance = instance;
+        pending2.OrchestrationStatus = Core.OrchestrationStatus.Pending;
+        Core.OrchestrationState terminal = CreateState("input", start: start);
+        terminal.OrchestrationInstance = instance;
+
+        this.orchestrationClient.SetupSequence(m => m.GetOrchestrationStateAsync(instance.InstanceId, false))
+            .ReturnsAsync([pending1])
+            .ReturnsAsync([pending2])
+            .ReturnsAsync([terminal]);
+
+        // act
+        OrchestrationMetadata metadata = await this.client.WaitForInstanceStartAsync(
+            instance.InstanceId, false, default);
+
+        // assert -- multiple polling iterations (exercising the polling loop, including its one-time
+        // initial phase offset followed by fixed-interval delays) still converge on the terminal state
+        // once observed.
+        this.orchestrationClient.Verify(
+            m => m.GetOrchestrationStateAsync(instance.InstanceId, false), Times.Exactly(3));
+        Validate(metadata, terminal, false);
+    }
+
+    [Fact]
+    public void ComputeNextPollingDelay_InitialDelay_NeverExceedsHistoricalOneSecondCadence()
+    {
+        // assert -- across many samples, the randomized initial-phase-offset delay must always be
+        // non-negative and never exceed the historical 1-second polling cadence, enforcing the max
+        // detection-latency contract for the very first delay of a WaitForInstanceStartAsync call.
+        for (int i = 0; i < 1000; i++)
+        {
+            TimeSpan delay = ShimDurableTaskClient.ComputeNextPollingDelay(isInitialDelay: true);
+            delay.Should().BeGreaterThanOrEqualTo(TimeSpan.Zero);
+            delay.Should().BeLessThan(TimeSpan.FromSeconds(1));
+        }
+    }
+
+    [Fact]
+    public void ComputeNextPollingDelay_SteadyState_ReturnsFixedHistoricalIntervalWithNoJitter()
+    {
+        // assert -- every delay after the initial phase offset must be exactly the fixed historical
+        // 1-second cadence with no jitter and no growth, so steady-state polling volume never exceeds
+        // (or falls below) the historical rate. This guards against a regression to either unconstrained
+        // backoff growth or a per-iteration jitter reduction that would increase polling frequency.
+        for (int i = 0; i < 100; i++)
+        {
+            TimeSpan delay = ShimDurableTaskClient.ComputeNextPollingDelay(isInitialDelay: false);
+            delay.Should().Be(TimeSpan.FromSeconds(1));
+        }
+    }
+
+    [Fact]
+    public async Task WaitForInstanceStart_InstanceNotFound_ThrowsImmediatelyWithoutPolling()
+    {
+        // arrange
+        string instanceId = Guid.NewGuid().ToString();
+        this.orchestrationClient.Setup(m => m.GetOrchestrationStateAsync(instanceId, false))
+            .ReturnsAsync([]);
+
+        // act
+        Func<Task> act = () => this.client.WaitForInstanceStartAsync(instanceId, false, default);
+
+        // assert -- not-found behavior is preserved: no retry/polling delay before throwing.
+        await act.Should().ThrowExactlyAsync<InvalidOperationException>()
+            .WithMessage($"Orchestration with instanceId '{instanceId}' does not exist");
+        this.orchestrationClient.Verify(
+            m => m.GetOrchestrationStateAsync(instanceId, false), Times.Once);
+    }
+
+    [Fact]
+    public async Task WaitForInstanceStart_CancelledDuringPollingDelay_ThrowsTaskCanceledException()
+    {
+        // arrange
+        DateTimeOffset start = DateTimeOffset.UtcNow;
+        OrchestrationInstance instance = new()
+        {
+            InstanceId = Guid.NewGuid().ToString(),
+            ExecutionId = Guid.NewGuid().ToString(),
+        };
+
+        Core.OrchestrationState pending = CreateState("input", start: start);
+        pending.OrchestrationInstance = instance;
+        pending.OrchestrationStatus = Core.OrchestrationStatus.Pending;
+
+        this.orchestrationClient.Setup(m => m.GetOrchestrationStateAsync(instance.InstanceId, false))
+            .ReturnsAsync([pending]);
+
+        using CancellationTokenSource cts = new();
+        DelayObservingShimDurableTaskClient client = new(
+            "test", new ShimDurableTaskClientOptions { Client = this.orchestrationClient.Object });
+
+        // act -- deterministically coordinate cancellation with the polling delay itself (no wall-clock
+        // guess, no real timer): wait until the fake delay seam confirms it has been entered for this
+        // loop iteration, THEN cancel. The fake delay never completes on its own -- it only completes
+        // when the *exact* cancellation token passed by production code is cancelled -- so this proves
+        // that token, and not some other code path (e.g. a later poll's own cancellation check), is what
+        // ends the wait.
+        Task waitTask = client.WaitForInstanceStartAsync(instance.InstanceId, false, cts.Token);
+        await client.DelayEntered.WaitAsync(TimeSpan.FromSeconds(10));
+        cts.Cancel();
+
+        Task completedTask = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(10)));
+
+        // assert -- the wait must end (via cancellation) promptly, without ever performing a second poll.
+        // Because the fake delay never completes unless the supplied token is cancelled, a regression that
+        // passes the wrong (or no) token into the delay would leave the delay -- and thus the wait --
+        // pending forever, causing this assertion to time out and fail instead of passing vacuously.
+        completedTask.Should().Be(waitTask, "the wait should be cancelled during the polling delay, not time out");
+        Func<Task> act = () => waitTask;
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        this.orchestrationClient.Verify(
+            m => m.GetOrchestrationStateAsync(instance.InstanceId, false), Times.Once);
+    }
+
+    /// <summary>
+    /// A <see cref="ShimDurableTaskClient"/> test double whose <see cref="DelayAsync"/> override replaces
+    /// the real polling delay with a fully controlled fake: it signals <see cref="DelayEntered"/> as soon
+    /// as it is called, then returns a task that never completes on its own (no real timer) and completes
+    /// -- via cancellation -- only when the *exact* <see cref="CancellationToken"/> supplied by the caller
+    /// is cancelled. This lets tests deterministically coordinate cancellation with the delay without any
+    /// wall-clock timing, and proves that cancelling the caller's token is what actually interrupts the
+    /// pending wait, rather than some unrelated code path (such as a subsequent poll's own cancellation
+    /// check) coincidentally producing the same observable outcome.
+    /// </summary>
+    sealed class DelayObservingShimDurableTaskClient(string name, ShimDurableTaskClientOptions options)
+        : ShimDurableTaskClient(name, options)
+    {
+        readonly TaskCompletionSource delayEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Gets a task that completes once <see cref="DelayAsync"/> has been called.</summary>
+        public Task DelayEntered => this.delayEntered.Task;
+
+        internal override Task DelayAsync(TimeSpan delay, CancellationToken cancellation)
+        {
+            TaskCompletionSource pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            cancellation.Register(() => pending.TrySetCanceled(cancellation));
+            this.delayEntered.TrySetResult();
+            return pending.Task;
+        }
+    }
+
+    [Fact]
     public Task ScheduleNewOrchestrationInstance_IdGenerated_NoInput()
         => this.RunScheduleNewOrchestrationInstanceAsync("test", null, null);
 
@@ -648,144 +803,184 @@ public class ShimDurableTaskClientTests
         this.orchestrationClient.VerifyAll();
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RestartAsync_EndToEnd(bool restartWithNewInstanceId)
+    public static IEnumerable<object?[]> RestartVersionCases()
     {
-        string originalInstanceId = "test-instance-id";
-        string orchestratorName = "TestOrchestrator";
-        object input = "test-input";
-        string serializedInput = "\"test-input\"";
+        foreach (string? version in new string?[] { "1.2.3", string.Empty, null, " 1.2.3 " })
+        {
+            foreach (bool newInstanceId in new[] { false, true })
+            {
+                foreach (OrchestrationStatus status in new[]
+                {
+                    OrchestrationStatus.Completed,
+                    OrchestrationStatus.Running,
+                    OrchestrationStatus.Pending,
+                    OrchestrationStatus.Suspended,
+                })
+                {
+                    yield return new object?[] { version, newInstanceId, status };
+                }
+            }
+        }
+    }
 
-        // Create a completed orchestration state
-        Core.OrchestrationState originalState = CreateState(input, "test-output");
-        originalState.OrchestrationInstance.InstanceId = originalInstanceId;
-        originalState.Name = orchestratorName;
-        originalState.OrchestrationStatus = Core.OrchestrationStatus.Completed;
+    [Theory]
+    [MemberData(nameof(RestartVersionCases))]
+    public async Task RestartAsync_PreservesOriginalVersion(
+        string? version, bool newInstanceId, OrchestrationStatus status)
+    {
+        // Arrange
+        string serializedInput = "{ \"message\": \"test-input\", \"value\": 42 }";
+        Core.OrchestrationState originalState = CreateState("test-input", "test-output");
+        originalState.Input = serializedInput;
+        originalState.Version = version;
+        originalState.OrchestrationStatus = status;
+        string originalInstanceId = originalState.OrchestrationInstance.InstanceId;
+        string originalExecutionId = originalState.OrchestrationInstance.ExecutionId;
+        Core.OrchestrationState olderState = CreateState("older-input", "older-output");
+        olderState.Version = "older-version";
+        olderState.OrchestrationInstance.InstanceId = originalInstanceId;
 
-        // Setup the mock to return the original orchestration state
-        this.orchestrationClient
+        ShimDurableTaskClient client = new(
+            "test",
+            new ShimDurableTaskClientOptions
+            {
+                Client = this.orchestrationClient.Object,
+                DefaultVersion = "configured-default",
+            });
+        MockSequence sequence = new();
+        this.orchestrationClient.InSequence(sequence)
             .Setup(x => x.GetOrchestrationStateAsync(originalInstanceId, false))
-            .ReturnsAsync(new List<Core.OrchestrationState> { originalState });
+            .ReturnsAsync(new List<Core.OrchestrationState> { originalState, olderState });
 
-        // Capture the TaskMessage for verification because we will create this message at RestartAsync.
-        TaskMessage? capturedMessage = null;
-        this.orchestrationClient
-            .Setup(x => x.CreateTaskOrchestrationAsync(It.IsAny<TaskMessage>(), It.IsAny<Core.OrchestrationStatus[]?>()))
-            .Callback<TaskMessage, Core.OrchestrationStatus[]?>((msg, _) => capturedMessage = msg)
+        bool requiresTermination = !newInstanceId && status != OrchestrationStatus.Completed;
+        if (requiresTermination)
+        {
+            Core.OrchestrationState terminalState = CreateState("after-wait-input", "output");
+            terminalState.Version = "wait-result-version";
+            terminalState.OrchestrationStatus = OrchestrationStatus.Terminated;
+            terminalState.OrchestrationInstance = originalState.OrchestrationInstance;
+            this.orchestrationClient.InSequence(sequence)
+                .Setup(x => x.ForceTerminateTaskOrchestrationAsync(originalInstanceId, It.IsAny<string>()))
+                .Returns(Task.CompletedTask);
+            this.orchestrationClient.InSequence(sequence)
+                .Setup(x => x.WaitForOrchestrationAsync(
+                    originalInstanceId, null, TimeSpan.MaxValue, CancellationToken.None))
+                .ReturnsAsync(terminalState);
+        }
+
+        TaskMessage? captured = null;
+        this.orchestrationClient.InSequence(sequence)
+            .Setup(x => x.CreateTaskOrchestrationAsync(It.IsAny<TaskMessage>(), null))
+            .Callback<TaskMessage, OrchestrationStatus[]?>((message, _) => captured = message)
             .Returns(Task.CompletedTask);
 
-        string restartedInstanceId = await this.client.RestartAsync(originalInstanceId, restartWithNewInstanceId);
+        // Act
+        string result = await client.RestartAsync(originalInstanceId, newInstanceId);
 
-        if (restartWithNewInstanceId)
+        // Assert
+        this.orchestrationClient.Verify(
+            x => x.GetOrchestrationStateAsync(originalInstanceId, false), Times.Once);
+        this.orchestrationClient.Verify(
+            x => x.CreateTaskOrchestrationAsync(It.IsAny<TaskMessage>(), null), Times.Once);
+        if (requiresTermination)
         {
-            restartedInstanceId.Should().NotBe(originalInstanceId);
+            this.orchestrationClient.Verify(
+                x => x.ForceTerminateTaskOrchestrationAsync(originalInstanceId, It.IsAny<string>()), Times.Once);
+            this.orchestrationClient.Verify(x => x.WaitForOrchestrationAsync(
+                originalInstanceId, null, TimeSpan.MaxValue, CancellationToken.None), Times.Once);
+        }
+
+        this.orchestrationClient.VerifyNoOtherCalls();
+        captured.Should().NotBeNull();
+        ExecutionStartedEvent started = captured!.Event.Should().BeOfType<ExecutionStartedEvent>().Subject;
+        started.Name.Should().Be(originalState.Name);
+        started.Input.Should().Be(serializedInput);
+        captured.OrchestrationInstance.InstanceId.Should().Be(result);
+        started.OrchestrationInstance.Should().BeSameAs(captured.OrchestrationInstance);
+        started.OrchestrationInstance.ExecutionId.Should().NotBeNullOrEmpty().And.NotBe(originalExecutionId);
+        if (newInstanceId)
+        {
+            result.Should().NotBe(originalInstanceId);
+            Guid.TryParseExact(result, "N", out _).Should().BeTrue();
         }
         else
         {
-            restartedInstanceId.Should().Be(originalInstanceId);
+            result.Should().Be(originalInstanceId);
         }
 
-        // Verify that CreateTaskOrchestrationAsync was called
-        this.orchestrationClient.Verify(
-            x => x.CreateTaskOrchestrationAsync(It.IsAny<TaskMessage>(), It.IsAny<Core.OrchestrationStatus[]?>()),
-            Times.Once);
+        started.Version.Should().Be(version);
+    }
 
-        // Verify the captured message details
-        capturedMessage.Should().NotBeNull();
-        capturedMessage!.Event.Should().BeOfType<ExecutionStartedEvent>();
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RestartAsync_InstanceNotFound_ThrowsArgumentException(bool nullList, bool newInstanceId)
+    {
+        // Arrange
+        IList<Core.OrchestrationState>? states = nullList ? null : new List<Core.OrchestrationState>();
+        this.orchestrationClient.Setup(x => x.GetOrchestrationStateAsync("source-id", false))
+            .ReturnsAsync(states!);
 
-        var startedEvent = (ExecutionStartedEvent)capturedMessage.Event;
-        startedEvent.Name.Should().Be(orchestratorName);
-        startedEvent.Input.Should().Be(serializedInput);
-        // TODO: once we support version at ShimDurableTaskClient, we should check version here. 
-        startedEvent.OrchestrationInstance.InstanceId.Should().Be(restartedInstanceId);
-        startedEvent.OrchestrationInstance.ExecutionId.Should().NotBeNullOrEmpty();
-        startedEvent.OrchestrationInstance.ExecutionId.Should().NotBe(originalState.OrchestrationInstance.ExecutionId);
+        // Act
+        Func<Task> act = () => this.client.RestartAsync("source-id", newInstanceId);
+
+        // Assert
+        await act.Should().ThrowExactlyAsync<ArgumentException>()
+            .WithMessage("An orchestration with the instanceId source-id was not found.");
+        this.orchestrationClient.Verify(x => x.GetOrchestrationStateAsync("source-id", false), Times.Once);
+        this.orchestrationClient.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestartAsync_PreCancelled_DoesNotRead(bool newInstanceId)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        cancellation.Cancel();
+
+        // Act
+        Func<Task> act = () => this.client.RestartAsync("source-id", newInstanceId, cancellation.Token);
+
+        // Assert
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        this.orchestrationClient.VerifyNoOtherCalls();
     }
 
     [Fact]
-    public async Task RestartAsync_InstanceNotFound_ThrowsArgumentException()
+    public async Task RestartAsync_CancelledWhileWaiting_DoesNotCreate()
     {
-        string nonExistentInstanceId = "non-existent-instance-id";
-
-        // Setup the mock to client return empty orchestration state (instance not found)
-        this.orchestrationClient
-            .Setup(x => x.GetOrchestrationStateAsync(nonExistentInstanceId, false))
-            .ReturnsAsync(new List<Core.OrchestrationState>());
-
-        // RestartAsync should throw an ArgumentException since the instance is not found
-        Func<Task> restartAction = () => this.client.RestartAsync(nonExistentInstanceId);
-
-        await restartAction.Should().ThrowAsync<ArgumentException>()
-            .WithMessage($"*An orchestration with the instanceId {nonExistentInstanceId} was not found*");
-    }
-
-    [Fact]
-    public async Task RestartAsync_TerminatesExistingRunningInstance()
-    {
-        string originalInstanceId = "test-instance-id";
-        string orchestratorName = "TestOrchestrator";
-        object input = "test-input";
-        string serializedInput = "\"test-input\"";
-        string originalExecutionId = "execution-id";
-
-        // Create a running orchestration state
-        Core.OrchestrationState originalState = CreateState(input, "test-output");
-        originalState.OrchestrationInstance.InstanceId = originalInstanceId;
-        originalState.OrchestrationInstance.ExecutionId = originalExecutionId;
-        originalState.Name = orchestratorName;
-        originalState.OrchestrationStatus = OrchestrationStatus.Running;
-
-        // Set up GetOrchestrationStateAsync to return Running first
-        this.orchestrationClient
-            .Setup(m => m.GetOrchestrationStateAsync(originalInstanceId, false))
-            .ReturnsAsync([originalState]);
-
-        // Set up termination call
-        this.orchestrationClient
-            .Setup(m => m.ForceTerminateTaskOrchestrationAsync(originalInstanceId, It.IsAny<string>()))
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        Core.OrchestrationState state = CreateState("input");
+        state.OrchestrationInstance.InstanceId = "source-id";
+        state.Version = "1.2.3";
+        this.orchestrationClient.Setup(x => x.GetOrchestrationStateAsync("source-id", false))
+            .ReturnsAsync(new List<Core.OrchestrationState> { state });
+        this.orchestrationClient.Setup(x => x.ForceTerminateTaskOrchestrationAsync("source-id", It.IsAny<string>()))
             .Returns(Task.CompletedTask);
-
-        // Set up waiting for the orchestration to terminate
-        this.orchestrationClient
-            .Setup(m => m.WaitForOrchestrationAsync(originalInstanceId, It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new OrchestrationState()
+        this.orchestrationClient.Setup(x => x.WaitForOrchestrationAsync(
+                "source-id", null, TimeSpan.MaxValue, cancellation.Token))
+            .Returns(() =>
             {
-                Name = orchestratorName,
-                OrchestrationInstance = new OrchestrationInstance
-                {
-                    InstanceId = originalInstanceId,
-                    ExecutionId = originalExecutionId,
-                },
-                OrchestrationStatus = OrchestrationStatus.Terminated
+                cancellation.Cancel();
+                return Task.FromCanceled<Core.OrchestrationState>(cancellation.Token);
             });
 
-        // Capture the TaskMessage for verification because we will create this message at RestartAsync.
-        TaskMessage? capturedMessage = null;
-        this.orchestrationClient
-            .Setup(x => x.CreateTaskOrchestrationAsync(It.IsAny<TaskMessage>(), It.IsAny<Core.OrchestrationStatus[]?>()))
-            .Callback<TaskMessage, Core.OrchestrationStatus[]?>((msg, _) => capturedMessage = msg)
-            .Returns(Task.CompletedTask);
+        // Act
+        Func<Task> act = () => this.client.RestartAsync("source-id", false, cancellation.Token);
 
-        string restartedInstanceId = await this.client.RestartAsync(originalInstanceId, restartWithNewInstanceId: false);
-
-        restartedInstanceId.Should().Be(originalInstanceId);
-
-        // Verify the captured message details
-        capturedMessage.Should().NotBeNull();
-        capturedMessage!.Event.Should().BeOfType<ExecutionStartedEvent>();
-
-        var startedEvent = (ExecutionStartedEvent)capturedMessage.Event;
-        startedEvent.Name.Should().Be(orchestratorName);
-        startedEvent.Input.Should().Be(serializedInput);
-        // TODO: once we support version at ShimDurableTaskClient, we should check version here. 
-        startedEvent.OrchestrationInstance.InstanceId.Should().Be(restartedInstanceId);
-        startedEvent.OrchestrationInstance.ExecutionId.Should().NotBeNullOrEmpty();
-        startedEvent.OrchestrationInstance.ExecutionId.Should().NotBe(originalExecutionId);
-
-        this.orchestrationClient.VerifyAll();
+        // Assert
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        this.orchestrationClient.Verify(x => x.GetOrchestrationStateAsync("source-id", false), Times.Once);
+        this.orchestrationClient.Verify(
+            x => x.ForceTerminateTaskOrchestrationAsync("source-id", It.IsAny<string>()), Times.Once);
+        this.orchestrationClient.Verify(x => x.WaitForOrchestrationAsync(
+            "source-id", null, TimeSpan.MaxValue, cancellation.Token), Times.Once);
+        this.orchestrationClient.VerifyNoOtherCalls();
     }
 
     static Core.OrchestrationState CreateState(

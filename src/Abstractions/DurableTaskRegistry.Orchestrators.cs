@@ -55,16 +55,8 @@ public partial class DurableTaskRegistry
         Check.NotDefault(name);
         Check.NotNull(factory);
 
-        TaskVersionKey key = new(name, version);
-        if (this.OrchestratorsByVersion.ContainsKey(key))
-        {
-            string message = string.IsNullOrEmpty(version.Version)
-                ? $"An {nameof(ITaskOrchestrator)} named '{name}' is already added."
-                : $"An {nameof(ITaskOrchestrator)} named '{name}' with version '{version.Version}' is already added.";
-            throw new ArgumentException(message, nameof(name));
-        }
-
-        this.OrchestratorsByVersion.Add(key, _ => factory());
+        CheckRegistrationAvailable(this.OrchestratorsByVersion, name, version);
+        this.OrchestratorsByVersion.Add(new(name, version), _ => factory());
         return this;
     }
 
@@ -307,14 +299,21 @@ public partial class DurableTaskRegistry
     /// <summary>
     /// Registers an orchestrator factory under every supplied version. This is the shared fan-out used by the
     /// type- and singleton-based registration overloads so that a class declaring multiple versions via
-    /// <see cref="DurableTaskAttribute.Version"/> is registered once per declared version.
+    /// <see cref="DurableTaskAttribute.Versions"/> is registered once per declared version.
     /// </summary>
     DurableTaskRegistry AddOrchestratorAllVersions(
         TaskName name, IReadOnlyList<TaskVersion> versions, Func<ITaskOrchestrator> factory)
     {
+        Check.NotDefault(name);
         foreach (TaskVersion version in versions)
         {
-            this.AddOrchestrator(name, version, factory);
+            CheckRegistrationAvailable(this.OrchestratorsByVersion, name, version);
+        }
+
+        Func<IServiceProvider, ITaskOrchestrator> registration = _ => factory();
+        foreach (TaskVersion version in versions)
+        {
+            this.OrchestratorsByVersion.Add(new(name, version), registration);
         }
 
         return this;

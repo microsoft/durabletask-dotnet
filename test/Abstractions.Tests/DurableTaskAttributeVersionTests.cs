@@ -134,21 +134,39 @@ public class DurableTaskAttributeVersionTests
             => Task.FromResult(input);
     }
 
-    [DurableTask("MultiVersion", Version = "v1,v2,v3")]
+    [Fact]
+    public void GetDurableTaskVersions_LiteralVersion_PreservesCommasAndWhitespace()
+    {
+        // Arrange
+        Type type = typeof(LiteralVersionWorkflow);
+
+        // Act
+        IReadOnlyList<TaskVersion> versions = type.GetDurableTaskVersions();
+
+        // Assert
+        versions.Should().ContainSingle().Which.Version.Should().Be(" v1,v2 ");
+    }
+
+    [DurableTask(Version = " v1,v2 ")]
+    sealed class LiteralVersionWorkflow
+    {
+    }
+
+    [DurableTask("MultiVersion", Versions = "v1,v2,v3")]
     sealed class MultiVersionTestOrchestrator : TaskOrchestrator<string, string>
     {
         public override Task<string> RunAsync(TaskOrchestrationContext context, string input)
             => Task.FromResult(input);
     }
 
-    [DurableTask("MessyMultiVersion", Version = " v1 , v2 ,v1,")]
+    [DurableTask("MessyMultiVersion", Versions = " v1 , v2 ,V1,")]
     sealed class MessyMultiVersionTestOrchestrator : TaskOrchestrator<string, string>
     {
         public override Task<string> RunAsync(TaskOrchestrationContext context, string input)
             => Task.FromResult(input);
     }
 
-    [DurableTask("WhitespaceEntryMultiVersion", Version = "v1, ,v2")]
+    [DurableTask("WhitespaceEntryMultiVersion", Versions = "v1, ,v2")]
     sealed class WhitespaceEntryMultiVersionTestOrchestrator : TaskOrchestrator<string, string>
     {
         public override Task<string> RunAsync(TaskOrchestrationContext context, string input)

@@ -22,21 +22,15 @@ namespace Microsoft.DurableTask.Client.Grpc;
 /// </remarks>
 sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
 {
-    /// <summary>
-    /// Methods on which a <see cref="StatusCode.DeadlineExceeded"/> response is expected behavior
-    /// (long-poll-style waits) and must NOT be counted toward the recreate threshold.
-    /// </summary>
-    static readonly HashSet<string> DeadlineExceededAllowedMethods = new(StringComparer.Ordinal)
-    {
-        "/TaskHubSidecarService/WaitForInstanceCompletion",
-        "/TaskHubSidecarService/WaitForInstanceStart",
-    };
-
     readonly Func<GrpcChannel, CancellationToken, Task<GrpcChannel>> recreator;
     readonly int failureThreshold;
     readonly TimeSpan minRecreateInterval;
     readonly bool ownsChannel;
     readonly ILogger logger;
+
+    // Reuse the continuation delegate. Calls without a caller token also reuse the method-name string
+    // as continuation state; cancellable calls carry the token so local cancellation stays neutral.
+    readonly Action<Task, object?> onUnaryCallCompleted;
 
     // Cancelled in DisposeAsync so an in-flight RecreateAsync stops promptly and does not leak the
     // freshly created channel back into our state after we've disposed.
@@ -68,6 +62,7 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
         this.minRecreateInterval = minRecreateInterval;
         this.ownsChannel = ownsChannel;
         this.logger = logger;
+        this.onUnaryCallCompleted = this.OnUnaryCallCompleted;
         this.state = new TransportState(initialChannel, initialChannel.CreateCallInvoker());
 
         // Backdate the initial timestamp so the first recreate is never blocked by the cooldown.
@@ -88,7 +83,7 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
         }
         catch (RpcException ex)
         {
-            this.RecordFailure(ex.StatusCode, method.FullName);
+            this.RecordFailure(ex.StatusCode, method.FullName, options.CancellationToken);
             throw;
         }
     }
@@ -98,7 +93,7 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
     {
         TransportState current = Volatile.Read(ref this.state);
         AsyncUnaryCall<TResponse> call = current.Invoker.AsyncUnaryCall(method, host, options, request);
-        this.ObserveOutcome(call.ResponseAsync, method.FullName);
+        this.ObserveOutcome(call.ResponseAsync, method.FullName, options.CancellationToken);
         return call;
     }
 
@@ -195,26 +190,36 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
         return TimeSpan.FromSeconds((double)elapsedTicks / Stopwatch.Frequency);
     }
 
-    void ObserveOutcome<TResponse>(Task<TResponse> responseAsync, string methodFullName)
+    void ObserveOutcome(Task responseAsync, string methodFullName, CancellationToken cancellation)
     {
-        // Use ContinueWith with TaskScheduler.Default so we don't capture sync context.
+        if (responseAsync.Status == TaskStatus.RanToCompletion)
+        {
+            this.RecordSuccess();
+            return;
+        }
+
+        object continuationState = cancellation.CanBeCanceled ? (methodFullName, cancellation) : methodFullName;
         responseAsync.ContinueWith(
-            (t, state) =>
-            {
-                var (self, name) = ((ChannelRecreatingCallInvoker, string))state!;
-                if (t.Status == TaskStatus.RanToCompletion)
-                {
-                    self.RecordSuccess();
-                }
-                else if (t.Exception?.InnerException is RpcException rpcEx)
-                {
-                    self.RecordFailure(rpcEx.StatusCode, name);
-                }
-            },
-            (this, methodFullName),
+            this.onUnaryCallCompleted,
+            continuationState,
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
+    }
+
+    void OnUnaryCallCompleted(Task task, object? continuationState)
+    {
+        if (task.Status == TaskStatus.RanToCompletion)
+        {
+            this.RecordSuccess();
+        }
+        else if (task.Exception?.InnerException is RpcException rpcEx)
+        {
+            (string methodFullName, CancellationToken cancellation) = continuationState is string method
+                ? (method, default)
+                : ((string, CancellationToken))continuationState!;
+            this.RecordFailure(rpcEx.StatusCode, methodFullName, cancellation);
+        }
     }
 
     void RecordSuccess()
@@ -222,8 +227,14 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
         Volatile.Write(ref this.consecutiveFailures, 0);
     }
 
-    void RecordFailure(StatusCode status, string methodFullName)
+    void RecordFailure(StatusCode status, string methodFullName, CancellationToken cancellation)
     {
+        if (status == StatusCode.Cancelled && cancellation.IsCancellationRequested)
+        {
+            // gRPC does not identify cancellation's origin; an actually cancelled caller token is neutral.
+            return;
+        }
+
         // Only count statuses that indicate an actual transport problem, not application-level errors:
         //   * Unavailable     — half-open connection, peer reset, or dead routing target.
         //   * DeadlineExceeded — the call exceeded the *client-supplied* deadline. This is a
@@ -236,7 +247,7 @@ sealed class ChannelRecreatingCallInvoker : CallInvoker, IAsyncDisposable
         bool counts = status switch
         {
             StatusCode.Unavailable => true,
-            StatusCode.DeadlineExceeded => !DeadlineExceededAllowedMethods.Contains(methodFullName),
+            StatusCode.DeadlineExceeded => !ProtoUtils.IsLongPollingMethod(methodFullName),
             _ => false,
         };
 

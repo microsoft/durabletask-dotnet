@@ -65,6 +65,7 @@ public static class DurableTaskSchedulerWorkerExtensions
                 options.EndpointAddress = connectionOptions.EndpointAddress;
                 options.TaskHubName = connectionOptions.TaskHubName;
                 options.Credential = connectionOptions.Credential;
+                options.CopyResourceIdFrom(connectionOptions);
                 options.AllowInsecureCredentials = connectionOptions.AllowInsecureCredentials;
             },
             configure);
@@ -100,7 +101,7 @@ public static class DurableTaskSchedulerWorkerExtensions
 
         builder.Services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IConfigureOptions<GrpcDurableTaskWorkerOptions>, ConfigureGrpcChannel>());
-        builder.UseGrpc(_ => { });
+        builder.UseGrpc(options => options.ConfigureForAzureManaged());
     }
 
     /// <summary>
@@ -183,7 +184,6 @@ public static class DurableTaskSchedulerWorkerExtensions
             }
 
             options.SetChannelRecreator((oldChannel, ct) => this.RecreateChannelAsync(cacheKey, source, oldChannel, ct));
-            options.ConfigureForAzureManaged();
         }
 
         /// <summary>

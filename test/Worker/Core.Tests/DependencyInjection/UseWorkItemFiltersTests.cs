@@ -282,6 +282,46 @@ public class UseWorkItemFiltersTests
         actual.Activities[0].Versions.Should().BeEquivalentTo([string.Empty, "v1"]);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WorkItemFilters_CurrentOrOlder_DoesNotWildcardNamesWithOnlyNewerVersions(bool registerUnversioned)
+    {
+        // Arrange
+        DurableTaskRegistry registry = new();
+        if (registerUnversioned)
+        {
+            registry.AddOrchestrator<UnversionedFilterWorkflow>();
+        }
+
+        registry.AddOrchestrator<VersionedFilterWorkflowV2>();
+        registry.AddActivity<VersionedFilterActivityV2>();
+        DurableTaskWorkerOptions options = new()
+        {
+            Versioning = new()
+            {
+                Version = "v1",
+                MatchStrategy = DurableTaskWorkerOptions.VersionMatchStrategy.CurrentOrOlder,
+            },
+        };
+
+        // Act
+        Func<DurableTaskWorkerWorkItemFilters> buildFilters = () =>
+            DurableTaskWorkerWorkItemFilters.FromDurableTaskRegistry(registry, options);
+
+        // Assert
+        if (registerUnversioned)
+        {
+            DurableTaskWorkerWorkItemFilters filters = buildFilters();
+            filters.Orchestrations.Should().ContainSingle().Which.Versions.Should().Equal(string.Empty);
+            filters.Activities.Should().BeEmpty();
+        }
+        else
+        {
+            buildFilters.Should().Throw<InvalidOperationException>().WithMessage("*CurrentOrOlder*v1*");
+        }
+    }
+
     [Fact]
     public void WorkItemFilters_DefaultNullWithVersioningNone_WhenExplicitlyOptedIn()
     {

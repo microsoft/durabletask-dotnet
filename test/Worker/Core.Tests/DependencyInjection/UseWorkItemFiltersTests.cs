@@ -282,18 +282,12 @@ public class UseWorkItemFiltersTests
         actual.Activities[0].Versions.Should().BeEquivalentTo([string.Empty, "v1"]);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void WorkItemFilters_CurrentOrOlder_DoesNotWildcardNamesWithOnlyNewerVersions(bool registerUnversioned)
+    [Fact]
+    public void WorkItemFilters_CurrentOrOlder_DoesNotWildcardNamesWithOnlyNewerVersions()
     {
         // Arrange
         DurableTaskRegistry registry = new();
-        if (registerUnversioned)
-        {
-            registry.AddOrchestrator<UnversionedFilterWorkflow>();
-        }
-
+        registry.AddOrchestrator<UnversionedFilterWorkflow>();
         registry.AddOrchestrator<VersionedFilterWorkflowV2>();
         registry.AddActivity<VersionedFilterActivityV2>();
         DurableTaskWorkerOptions options = new()
@@ -306,19 +300,72 @@ public class UseWorkItemFiltersTests
         };
 
         // Act
-        Func<DurableTaskWorkerWorkItemFilters> buildFilters = () =>
-            DurableTaskWorkerWorkItemFilters.FromDurableTaskRegistry(registry, options);
+        DurableTaskWorkerWorkItemFilters filters = DurableTaskWorkerWorkItemFilters.FromDurableTaskRegistry(registry, options);
 
         // Assert
-        if (registerUnversioned)
+        filters.Orchestrations.Should().ContainSingle().Which.Versions.Should().Equal(string.Empty);
+        filters.Activities.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, "FilterActivity")]
+    public void WorkItemFilters_CurrentOrOlder_LaterOverrideWins(bool useExplicitFilters, string? activityName)
+    {
+        // Arrange
+        ServiceCollection services = new();
+        DurableTaskWorkerWorkItemFilters? replacement = useExplicitFilters ? new() : null;
+        if (activityName is not null)
         {
-            DurableTaskWorkerWorkItemFilters filters = buildFilters();
-            filters.Orchestrations.Should().ContainSingle().Which.Versions.Should().Equal(string.Empty);
+            replacement!.Activities = [new(activityName, ["v2"])];
+        }
+
+        services.AddDurableTaskWorker("overridden", builder =>
+        {
+            RegisterWorkerWithOnlyNewerTasks(builder);
+            builder.UseWorkItemFilters();
+            builder.UseWorkItemFilters(replacement);
+        });
+        services.AddDurableTaskWorker("generated", builder =>
+        {
+            RegisterWorkerWithOnlyNewerTasks(builder);
+            builder.UseWorkItemFilters(null);
+            builder.UseWorkItemFilters();
+            builder.UseWorkItemFilters();
+        });
+
+        // Act
+        using ServiceProvider provider = services.BuildServiceProvider();
+        IOptionsMonitor<DurableTaskWorkerWorkItemFilters> monitor =
+            provider.GetRequiredService<IOptionsMonitor<DurableTaskWorkerWorkItemFilters>>();
+        DurableTaskWorkerWorkItemFilters filters = monitor.Get("overridden");
+        Action getGenerated = () => monitor.Get("generated");
+
+        // Assert
+        filters.Orchestrations.Should().BeEmpty();
+        filters.Entities.Should().BeEmpty();
+        if (activityName is null)
+        {
             filters.Activities.Should().BeEmpty();
         }
         else
         {
-            buildFilters.Should().Throw<InvalidOperationException>().WithMessage("*CurrentOrOlder*v1*");
+            filters.Activities.Should().ContainSingle().Which.Name.Should().Be(activityName);
+            filters.Activities[0].Versions.Should().Equal("v2");
+        }
+
+        getGenerated.Should().Throw<OptionsValidationException>()
+            .Which.Failures.Should().ContainSingle().Which.Should().Contain("CurrentOrOlder worker version 'v1'");
+
+        static void RegisterWorkerWithOnlyNewerTasks(IDurableTaskWorkerBuilder builder)
+        {
+            builder.AddTasks(registry => registry.AddActivity<VersionedFilterActivityV2>());
+            builder.UseVersioning(new()
+            {
+                Version = "v1",
+                MatchStrategy = DurableTaskWorkerOptions.VersionMatchStrategy.CurrentOrOlder,
+            });
         }
     }
 
@@ -589,13 +636,19 @@ public class UseWorkItemFiltersTests
     }
 
     [Fact]
-    public void WorkItemFilters_DefaultEmptyRegistry_ProducesEmptyFilters()
+    public void WorkItemFilters_CurrentOrOlder_EmptyRegistry_ProducesEmptyFilters()
     {
         // Arrange
         ServiceCollection services = new();
         services.AddDurableTaskWorker("test", builder =>
         {
             builder.AddTasks(_ => { });
+            builder.UseVersioning(new()
+            {
+                Version = "v1",
+                MatchStrategy = DurableTaskWorkerOptions.VersionMatchStrategy.CurrentOrOlder,
+            });
+            builder.UseWorkItemFilters();
         });
 
         // Act

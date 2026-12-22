@@ -29,6 +29,8 @@ public class DurableTaskWorkerWorkItemFilters
     /// </summary>
     public IReadOnlyList<EntityFilter> Entities { get; set; } = [];
 
+    internal string? UnmatchedCurrentOrOlderVersion { get; set; }
+
     /// <summary>
     /// Creates a new instance of the <see cref="DurableTaskWorkerWorkItemFilters"/> class.
     /// </summary>
@@ -73,19 +75,15 @@ public class DurableTaskWorkerWorkItemFilters
             .Select(filter => new ActivityFilter(filter.Key, filter.Versions))
             .ToList();
 
-        if (maximumVersion is not null
+        bool noEligibleTasks = maximumVersion is not null
             && orchestrationFilters.Count == 0
             && activityFilters.Count == 0
             && registry.Entities.Count == 0
-            && (registry.OrchestratorsByVersion.Count != 0 || registry.ActivitiesByVersion.Count != 0))
-        {
-            // An entirely empty filter would turn filtering off rather than match no work.
-            throw new InvalidOperationException(
-                $"No registered tasks match the CurrentOrOlder worker version '{maximumVersion}'.");
-        }
+            && (registry.OrchestratorsByVersion.Count != 0 || registry.ActivitiesByVersion.Count != 0);
 
         return new DurableTaskWorkerWorkItemFilters
         {
+            UnmatchedCurrentOrOlderVersion = noEligibleTasks ? maximumVersion : null,
             Orchestrations = orchestrationFilters,
             Activities = activityFilters,
             Entities = registry.Entities.Select(entity => new EntityFilter

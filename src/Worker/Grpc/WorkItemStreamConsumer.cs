@@ -71,7 +71,8 @@ internal static class WorkItemStreamConsumer
     /// real elapsed time. Never invoked when <paramref name="silentDisconnectTimeout"/> disables
     /// detection.
     /// </param>
-    /// <param name="recovery">When enabled, arbitrates heartbeat timeout and settlement recovery for this stream.</param>
+    /// <param name="recovery">Coordinates the incoming ping timeout with settlement recovery.</param>
+    /// <param name="sendHeartbeats">Sends heartbeats for this stream until its token is canceled.</param>
     /// <returns>The classified outcome plus whether any message was observed.</returns>
     public static async Task<WorkItemStreamResult> ConsumeAsync(
         Func<CancellationToken, Action, IAsyncEnumerable<P.WorkItem>> openStream,
@@ -80,7 +81,8 @@ internal static class WorkItemStreamConsumer
         Action? onFirstMessage,
         CancellationToken cancellation,
         Action? onSilentDisconnectTimerArmed = null,
-        WorkItemStreamRecovery? recovery = null)
+        WorkItemStreamRecovery? recovery = null,
+        Func<P.HealthPing, CancellationToken, Task>? sendHeartbeats = null)
     {
         bool silentDisconnectEnabled = silentDisconnectTimeout > TimeSpan.Zero;
 
@@ -120,10 +122,18 @@ internal static class WorkItemStreamConsumer
             }
         }
 
+        Task? heartbeats = null;
         try
         {
             await foreach (P.WorkItem workItem in openStream(tokenSource.Token, ObserveMessage).ConfigureAwait(false))
             {
+                // Only the opening ping can start heartbeats for this stream.
+                if (!firstMessageObserved && sendHeartbeats is not null &&
+                    workItem.HealthPing is { HeartbeatToken.Length: > 0, HeartbeatInterval: not null } ping)
+                {
+                    heartbeats = sendHeartbeats(ping, tokenSource.Token);
+                }
+
                 ObserveMessage();
                 onItem(workItem);
             }
@@ -137,6 +147,23 @@ internal static class WorkItemStreamConsumer
             && !cancellation.IsCancellationRequested)
         {
             // grpc-dotnet surfaces local read cancellation as Cancelled by default.
+        }
+        finally
+        {
+            if (heartbeats is not null)
+            {
+                // A server close can end the read without canceling the worker.
+                timeoutSource.CancelAfter(Timeout.Infinite);
+                tokenSource.Cancel();
+                try
+                {
+                    await heartbeats.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (tokenSource.IsCancellationRequested)
+                {
+                    // The stream ended while waiting for the next heartbeat.
+                }
+            }
         }
 
         if (cancellation.IsCancellationRequested)

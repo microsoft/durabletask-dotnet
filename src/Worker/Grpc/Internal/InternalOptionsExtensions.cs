@@ -71,6 +71,7 @@ public static class InternalOptionsExtensions
     /// </remarks>
     public static void ConfigureForAzureManaged(this GrpcDurableTaskWorkerOptions options)
     {
+        options.Capabilities.Add(P.WorkerCapability.Heartbeat);
         options.ReconnectOnUnconfirmedAbandonment = true;
         options.Internal.ConvertOrchestrationEntityEvents = true;
         options.Internal.InsertEntityUnlocksOnCompletion = true;

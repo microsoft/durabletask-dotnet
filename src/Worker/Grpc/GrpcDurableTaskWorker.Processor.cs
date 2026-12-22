@@ -107,9 +107,7 @@ sealed partial class GrpcDurableTaskWorker
                 }
                 catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
                 {
-                    // Only HelloAsync carries a deadline. Once the work-item stream is established,
-                    // ProcessWorkItemsAsync relies on the silent-disconnect timer instead of per-read deadlines.
-                    // A DeadlineExceeded here therefore means the handshake hung on a stale or half-open channel.
+                    // Heartbeat calls handle their own deadlines. This one comes from HelloAsync.
                     this.Logger.HelloTimeout(this.internalOptions.HelloDeadline);
                     channelLikelyPoisoned = true;
                 }
@@ -408,7 +406,10 @@ sealed partial class GrpcDurableTaskWorker
                 workItem => this.DispatchWorkItem(workItem, recovery, cancellation),
                 onFirstMessage,
                 cancellation,
-                recovery: recovery);
+                recovery: recovery,
+                sendHeartbeats: this.worker.grpcOptions.Capabilities.Contains(P.WorkerCapability.Heartbeat)
+                    ? this.SendWorkerHeartbeatsAsync
+                    : null);
 
             switch (result.Outcome)
             {
@@ -443,6 +444,63 @@ sealed partial class GrpcDurableTaskWorker
             }
 
             return result.Outcome;
+        }
+
+        async Task SendWorkerHeartbeatsAsync(P.HealthPing ping, CancellationToken cancellation)
+        {
+            TimeSpan interval;
+            try
+            {
+                interval = ping.HeartbeatInterval.ToTimeSpan();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                interval = TimeSpan.Zero;
+            }
+
+            // Task.Delay must support the interval on all target frameworks.
+            if (interval.TotalMilliseconds is < 1 or > int.MaxValue - 1)
+            {
+                this.Logger.WorkerHeartbeatFailed("InvalidInterval");
+                return;
+            }
+
+            P.WorkerHeartbeatRequest request = new() { HeartbeatToken = ping.HeartbeatToken };
+            string? lastFailure = null;
+            Task nextTick = Task.Delay(interval, cancellation);
+            while (!cancellation.IsCancellationRequested)
+            {
+                await nextTick.ConfigureAwait(false);
+
+                // Start the next wait now so a slow call does not add another full interval.
+                nextTick = Task.Delay(interval, cancellation);
+                string? failure;
+                try
+                {
+                    P.WorkerHeartbeatResponse response = await this.client.SendWorkerHeartbeatAsync(
+                        request,
+                        deadline: DateTime.UtcNow.Add(interval),
+                        cancellationToken: cancellation);
+                    failure = response.Accepted ? null : "Rejected";
+                }
+                catch (Exception ex)
+                {
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    failure = ex is RpcException rpc ? rpc.StatusCode.ToString() : ex.GetType().Name;
+                }
+
+                // A different backend may have received the call. Keep the stream open.
+                if (failure is not null && failure != lastFailure)
+                {
+                    this.Logger.WorkerHeartbeatFailed(failure);
+                }
+
+                lastFailure = failure;
+            }
         }
 
         async IAsyncEnumerable<P.WorkItem> ReadWorkItemsAsync(
@@ -548,10 +606,7 @@ sealed partial class GrpcDurableTaskWorker
             }
             else if (workItem.RequestCase == P.WorkItem.RequestOneofCase.HealthPing)
             {
-                // Health pings are heartbeat-only signals from the backend; the silent-disconnect
-                // timer reset (handled inside WorkItemStreamConsumer) is the actionable behavior.
-                // Logging at Trace allows operators to confirm liveness without flooding info-level
-                // telemetry.
+                // The stream consumer handles the opening ping and resets the read timeout.
                 this.Logger.ReceivedHealthPing();
             }
             else

@@ -116,5 +116,8 @@ namespace Microsoft.DurableTask.Worker.Grpc
 
         [LoggerMessage(EventId = 81, Level = LogLevel.Warning, Message = "Reconnecting the work-item stream after unconfirmed abandonment so the backend can release outstanding deliveries.")]
         public static partial void ReconnectingAfterAbandonmentFailure(this ILogger logger);
+
+        [LoggerMessage(EventId = 82, Level = LogLevel.Warning, Message = "Worker heartbeat failed ({reason}). The worker will continue listening for work.")]
+        public static partial void WorkerHeartbeatFailed(this ILogger logger, string reason);
     }
 }

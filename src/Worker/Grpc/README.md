@@ -14,4 +14,15 @@ Closing the stream does not cancel handlers. If the drain deadline expires, the 
 
 On DTS, an abandonment response of `NotFound` alone does not prove the delivery was already released: it can also mean the hub was missing or access was denied. With recovery enabled the worker treats it as unconfirmed. This is separate from DTS rejecting an old completion token after redelivery.
 
+## Worker heartbeats
+
+`UseDurableTaskScheduler` enables worker heartbeats. Plain `UseGrpc` workers keep their existing defaults.
+When the opening `GetWorkItems` ping supplies a token and interval, the worker sends `SendWorkerHeartbeat`
+on the same client at that interval. It keeps sending while processing work or draining. Later empty pings
+leave the token and interval unchanged.
+
+A rejection can mean that a different backend received the heartbeat. If the RPC fails, the outcome is unknown.
+The worker logs a warning and keeps sending on schedule in either case. The incoming stream timeout still
+applies independently. When the stream ends, the worker cancels any pending heartbeat before reconnecting.
+
 For more information, see https://github.com/microsoft/durabletask-dotnet

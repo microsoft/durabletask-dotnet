@@ -25,7 +25,7 @@ internal enum WorkItemStreamOutcome
 
 /// <summary>Result of consuming a work-item stream.</summary>
 /// <param name="Outcome">Why the loop terminated.</param>
-/// <param name="FirstMessageObserved">Whether at least one message was delivered before termination.</param>
+/// <param name="FirstMessageObserved">Whether the stream delivered work or a regular ping.</param>
 internal readonly record struct WorkItemStreamResult(WorkItemStreamOutcome Outcome, bool FirstMessageObserved);
 
 /// <summary>
@@ -59,8 +59,7 @@ internal static class WorkItemStreamConsumer
     /// timer has been re-armed.
     /// </param>
     /// <param name="onFirstMessage">
-    /// Optional callback invoked exactly once when the first message is observed. Used by callers to
-    /// reset retry counters that should only count consecutive transport failures.
+    /// Called once when the stream delivers its first work item or regular ping.
     /// </param>
     /// <param name="cancellation">Outer worker cancellation token.</param>
     /// <param name="onSilentDisconnectTimerArmed">
@@ -71,8 +70,9 @@ internal static class WorkItemStreamConsumer
     /// real elapsed time. Never invoked when <paramref name="silentDisconnectTimeout"/> disables
     /// detection.
     /// </param>
-    /// <param name="recovery">When enabled, arbitrates heartbeat timeout and settlement recovery for this stream.</param>
-    /// <returns>The classified outcome plus whether any message was observed.</returns>
+    /// <param name="recovery">Coordinates the incoming ping timeout with settlement recovery.</param>
+    /// <param name="sendHeartbeats">Sends heartbeats for this stream until its token is canceled.</param>
+    /// <returns>The outcome and whether the stream delivered work or a regular ping.</returns>
     public static async Task<WorkItemStreamResult> ConsumeAsync(
         Func<CancellationToken, Action, IAsyncEnumerable<P.WorkItem>> openStream,
         TimeSpan silentDisconnectTimeout,
@@ -80,7 +80,8 @@ internal static class WorkItemStreamConsumer
         Action? onFirstMessage,
         CancellationToken cancellation,
         Action? onSilentDisconnectTimerArmed = null,
-        WorkItemStreamRecovery? recovery = null)
+        WorkItemStreamRecovery? recovery = null,
+        Func<P.HealthPing, CancellationToken, Task>? sendHeartbeats = null)
     {
         bool silentDisconnectEnabled = silentDisconnectTimeout > TimeSpan.Zero;
 
@@ -120,11 +121,24 @@ internal static class WorkItemStreamConsumer
             }
         }
 
+        Task? heartbeats = null;
         try
         {
             await foreach (P.WorkItem workItem in openStream(tokenSource.Token, ObserveMessage).ConfigureAwait(false))
             {
-                ObserveMessage();
+                if (!firstMessageObserved && heartbeats is null && sendHeartbeats is not null &&
+                    workItem.HealthPing is { HeartbeatToken.Length: > 0 } ping &&
+                    ping.HeartbeatInterval is { Seconds: > 0 } or { Seconds: 0, Nanos: > 0 })
+                {
+                    // The stream can fail right after the opening ping. Keep the retry counters until the next message.
+                    ArmSilentDisconnectTimer();
+                    heartbeats = sendHeartbeats(ping, tokenSource.Token);
+                }
+                else
+                {
+                    ObserveMessage();
+                }
+
                 onItem(workItem);
             }
         }
@@ -137,6 +151,25 @@ internal static class WorkItemStreamConsumer
             && !cancellation.IsCancellationRequested)
         {
             // grpc-dotnet surfaces local read cancellation as Cancelled by default.
+        }
+        finally
+        {
+            if (heartbeats is not null)
+            {
+                // Stop the read timer so cleanup can't turn a graceful close into a timeout.
+                timeoutSource.CancelAfter(Timeout.Infinite);
+
+                // Stop heartbeats when the server closes the stream but the worker keeps running.
+                tokenSource.Cancel();
+                try
+                {
+                    await heartbeats.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (tokenSource.IsCancellationRequested)
+                {
+                    // The stream ended while waiting for the next heartbeat.
+                }
+            }
         }
 
         if (cancellation.IsCancellationRequested)

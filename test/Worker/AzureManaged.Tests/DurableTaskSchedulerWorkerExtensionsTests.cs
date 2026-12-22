@@ -221,8 +221,10 @@ public class DurableTaskSchedulerWorkerExtensionsTests
         optionsMonitor.Should().NotBeNull();
         DurableTaskSchedulerWorkerOptions options = optionsMonitor!.Get("CustomName");
         options.Should().NotBeNull();
-        provider.GetRequiredService<IOptionsMonitor<GrpcDurableTaskWorkerOptions>>()
-            .Get("CustomName").ReconnectOnUnconfirmedAbandonment.Should().BeTrue();
+        GrpcDurableTaskWorkerOptions grpcOptions = provider.GetRequiredService<IOptionsMonitor<GrpcDurableTaskWorkerOptions>>()
+            .Get("CustomName");
+        grpcOptions.ReconnectOnUnconfirmedAbandonment.Should().BeTrue();
+        grpcOptions.Capabilities.Should().Contain(Protobuf.WorkerCapability.Heartbeat);
         options.EndpointAddress.Should().Be(ValidEndpoint); // The https:// prefix is added by CreateChannel, not in the extension method
         options.TaskHubName.Should().Be(ValidTaskHub);
         options.Credential.Should().BeOfType<DefaultAzureCredential>();

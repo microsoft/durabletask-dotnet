@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Threading.Channels;
 using Azure;
 using DurableTask.Core;
 using DurableTask.Core.History;
@@ -907,6 +908,180 @@ public class GrpcDurableTaskWorkerTests
         logs!.Should().Contain(log => log.Message.Contains("Channel to backend has stopped receiving traffic"));
         logs.Should().Contain(log => log.Message.Contains("Recreating gRPC channel to backend"));
     }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 4)]
+    public async Task WorkerHeartbeats_OpeningPingPreservesReconnectBackoffAsync(bool sendRegularPing, int expectedStreams)
+    {
+        // 1. Request a new channel after three consecutive failures.
+        using CancellationTokenSource shutdown = new(TimeSpan.FromSeconds(5));
+        GrpcDurableTaskWorkerOptions options = new();
+        options.ConfigureForAzureManaged();
+        options.Internal.ChannelRecreateFailureThreshold = 3;
+        options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        TestLogProvider logs = new(new NullOutput());
+        GrpcDurableTaskWorker worker = CreateWorker(
+            options,
+            new DurableTaskWorkerOptions { Logging = { UseLegacyCategories = false } },
+            new SimpleLoggerFactory(logs));
+
+        // 2. Fail each stream after the opening ping. Only stream two may also send a regular ping.
+        ScriptedWorkerCallInvoker invoker = new(
+            (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
+            (stream, _) => CreateServerStreamingCall(new ScriptedWorkItemReader((read, _) =>
+            {
+                if (stream > expectedStreams)
+                {
+                    shutdown.Cancel();
+                }
+                else if (read == 1)
+                {
+                    return Task.FromResult(OpeningPing($"stream-{stream}", TimeSpan.FromSeconds(30)));
+                }
+                else if (sendRegularPing && stream == 2 && read == 2)
+                {
+                    return Task.FromResult(new P.WorkItem { HealthPing = new() });
+                }
+
+                throw new RpcException(new Status(StatusCode.Unavailable, "Stream lost"));
+            })));
+        object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
+        ProcessorExitReason reason = await InvokeProcessorExecuteAsync(processor, shutdown.Token);
+
+        // 3. Only the regular ping resets the failure count and retry attempt.
+        Assert.Equal(ProcessorExitReason.ChannelRecreateRequested, reason);
+        Assert.Equal(expectedStreams, invoker.GetWorkItemsCallCount);
+        Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
+        int[] expectedAttempts = sendRegularPing ? [0, 0, 1] : [0, 1];
+        Assert.Equal(
+            expectedAttempts.Select(attempt => $"Reconnect attempt {attempt} will retry after 0 ms."),
+            entries.Where(entry => entry.EventId.Name == "ReconnectBackoff").Select(entry => entry.Message));
+    }
+
+    [Fact]
+    public async Task WorkerHeartbeats_KeepSendingUntilTheStreamEndsAsync()
+    {
+        // 1. Open a scheduler stream with a token, then send an empty ping.
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+        using CancellationTokenSource shutdown = new();
+        GrpcDurableTaskWorkerOptions options = new();
+        options.ConfigureForAzureManaged();
+        options.Internal.ReconnectBackoffBase = options.Internal.ReconnectBackoffCap = TimeSpan.Zero;
+        TimeSpan interval = TimeSpan.FromMilliseconds(50);
+        TaskCompletionSource disconnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = Channel.CreateUnbounded<(string Token, CallOptions Options, TaskCompletionSource<object> Reply)>();
+        ScriptedWorkerCallInvoker invoker = new(
+            (_, _) => CreateUnaryCall(Task.FromResult(new Empty())),
+            (stream, _) => CreateServerStreamingCall(new ScriptedWorkItemReader(async (read, ct) =>
+            {
+                if (read == 1)
+                {
+                    return OpeningPing($"stream-{stream}", interval);
+                }
+
+                if (read == 2)
+                {
+                    return new P.WorkItem { HealthPing = new() };
+                }
+
+                if (stream == 1)
+                {
+                    await disconnect.Task.WaitAsync(ct);
+                    throw new RpcException(new Status(StatusCode.Unavailable, "Stream lost"));
+                }
+
+                await Task.Delay(Timeout.Infinite, ct);
+                throw new InvalidOperationException();
+            })))
+        {
+            UnaryResponse = (_, request, call) =>
+            {
+                TaskCompletionSource<object> reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                P.WorkerHeartbeatRequest heartbeat = (P.WorkerHeartbeatRequest)request;
+                calls.Writer.TryWrite((heartbeat.HeartbeatToken, call, reply));
+                return reply.Task.WaitAsync(call.CancellationToken);
+            },
+        };
+        TestLogProvider logs = new(new NullOutput());
+        GrpcDurableTaskWorker worker = CreateWorker(
+            options,
+            new DurableTaskWorkerOptions { Logging = { UseLegacyCategories = false } },
+            new SimpleLoggerFactory(logs));
+        object processor = CreateProcessor(worker, new P.TaskHubSidecarService.TaskHubSidecarServiceClient(invoker));
+        Task<ProcessorExitReason> processing = InvokeProcessorExecuteAsync(processor, shutdown.Token);
+        try
+        {
+            // 2. Reject two calls, fail one, then accept one on the same stream.
+            foreach (bool? accepted in new bool?[] { false, false, null, true })
+            {
+                var heartbeat = await calls.Reader.ReadAsync(timeout.Token);
+                Assert.Equal("stream-1", heartbeat.Token);
+                Assert.NotNull(heartbeat.Options.Deadline);
+                if (accepted.HasValue)
+                {
+                    heartbeat.Reply.SetResult(new P.WorkerHeartbeatResponse { Accepted = accepted.Value });
+                }
+                else
+                {
+                    heartbeat.Reply.SetException(new RpcException(new Status(StatusCode.Unavailable, "Heartbeat failed")));
+                }
+            }
+
+            // 3. Hold a call past the next tick. No other heartbeat should start.
+            var stalled = await calls.Reader.ReadAsync(timeout.Token);
+            Assert.Equal("stream-1", stalled.Token);
+            await Task.Delay(interval * 2, timeout.Token);
+            Assert.False(calls.Reader.TryPeek(out _));
+
+            // 4. Time out the call. The next heartbeat gets a full interval on the same stream.
+            DateTime beforeRetry = DateTime.UtcNow;
+            stalled.Reply.SetException(new RpcException(new Status(StatusCode.DeadlineExceeded, "Heartbeat timed out")));
+            var pending = await calls.Reader.ReadAsync(timeout.Token);
+            DateTime afterRetry = DateTime.UtcNow;
+            Assert.Equal("stream-1", pending.Token);
+            Assert.NotNull(pending.Options.Deadline);
+            Assert.InRange(pending.Options.Deadline.Value, beforeRetry + interval, afterRetry + interval);
+            Assert.Contains(P.WorkerCapability.Heartbeat, invoker.LastWorkItemsRequest!.Capabilities);
+            Assert.Contains(P.WorkerCapability.HistoryStreaming, invoker.LastWorkItemsRequest.Capabilities);
+            Assert.Equal(1, invoker.GetWorkItemsCallCount);
+
+            // 5. Drop the stream during a call. The next stream must use its own token.
+            disconnect.SetResult();
+            var current = await calls.Reader.ReadAsync(timeout.Token);
+            Assert.True(pending.Options.CancellationToken.IsCancellationRequested);
+            Assert.Equal("stream-2", current.Token);
+            Assert.Equal(2, invoker.GetWorkItemsCallCount);
+
+            // 6. Shut down with the new heartbeat still pending.
+            shutdown.Cancel();
+            Assert.Equal(ProcessorExitReason.Shutdown, await processing.WaitAsync(timeout.Token));
+            Assert.True(current.Options.CancellationToken.IsCancellationRequested);
+
+            // 7. Warn once per failure reason and keep the token out of logs.
+            Assert.True(logs.TryGetLogs(Category, out IReadOnlyCollection<LogEntry>? entries));
+            string[] warnings = entries.Where(e => e.EventId.Name == "WorkerHeartbeatFailed").Select(e => e.Message).ToArray();
+            Assert.Equal(3, warnings.Length);
+            Assert.Contains("Rejected", warnings[0]);
+            Assert.Contains("Unavailable", warnings[1]);
+            Assert.Contains("DeadlineExceeded", warnings[2]);
+            Assert.All(warnings, message => Assert.DoesNotContain("stream-1", message));
+        }
+        finally
+        {
+            shutdown.Cancel();
+            await processing.WaitAsync(timeout.Token);
+        }
+    }
+
+    static P.WorkItem OpeningPing(string token, TimeSpan interval) => new()
+    {
+        HealthPing = new P.HealthPing
+        {
+            HeartbeatToken = token,
+            HeartbeatInterval = Duration.FromTimeSpan(interval),
+        },
+    };
 
     [Fact]
     public async Task ProcessorExecuteAsync_GracefulDrainAfterFirstMessage_ReconnectsWithoutChannelRecreate()
@@ -2905,6 +3080,8 @@ public class GrpcDurableTaskWorkerTests
 
         public int GetWorkItemsCallCount => Volatile.Read(ref this.getWorkItemsCallCount);
 
+        public P.GetWorkItemsRequest? LastWorkItemsRequest { get; private set; }
+
         public Func<string, object, CallOptions, Task<object>>? UnaryResponse { get; init; }
 
         public override TResponse BlockingUnaryCall<TRequest, TResponse>(Method<TRequest, TResponse> method, string? host, CallOptions options, TRequest request)
@@ -2934,6 +3111,7 @@ public class GrpcDurableTaskWorkerTests
         {
             if (method.FullName == "/TaskHubSidecarService/GetWorkItems")
             {
+                this.LastWorkItemsRequest = (P.GetWorkItemsRequest)(object)request;
                 AsyncServerStreamingCall<P.WorkItem> call = this.getWorkItemsFactory(Interlocked.Increment(ref this.getWorkItemsCallCount), options);
                 return (AsyncServerStreamingCall<TResponse>)(object)call;
             }

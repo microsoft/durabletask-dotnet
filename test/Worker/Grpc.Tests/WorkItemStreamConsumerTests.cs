@@ -119,33 +119,156 @@ public class WorkItemStreamConsumerTests
         result.FirstMessageObserved.Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerHeartbeats_OnlyStartFromTheOpeningPingAsync(bool firstDeliveryFailed)
+    {
+        // 1. Start with an empty ping or a delivery handled before dispatch.
+        int started = 0;
+        P.WorkItem late = OpeningPing();
+
+        // 2. A later ping must not start heartbeats.
+        WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
+            (_, observe) =>
+            {
+                if (firstDeliveryFailed)
+                {
+                    observe();
+                    return StreamOf(late);
+                }
+
+                return StreamOf(new P.WorkItem { HealthPing = new() }, late);
+            },
+            ShortTimeout,
+            _ => { },
+            null,
+            CancellationToken.None,
+            sendHeartbeats: (_, _) =>
+            {
+                started++;
+                return Task.CompletedTask;
+            });
+        Assert.Equal(WorkItemStreamOutcome.GracefulDrain, result.Outcome);
+        Assert.Equal(0, started);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(-1000)]
+    public async Task WorkerHeartbeats_NonPositiveIntervalCountsAsRegularPingAsync(int intervalMilliseconds)
+    {
+        // 1. Send a token with a zero or negative interval.
+        P.WorkItem ping = OpeningPing(TimeSpan.FromMilliseconds(intervalMilliseconds));
+        List<P.WorkItem> received = [];
+        int firstMessages = 0;
+        int started = 0;
+
+        // 2. Close the stream right after the ping.
+        WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
+            (_, _) => StreamOf(ping),
+            ShortTimeout,
+            received.Add,
+            () => firstMessages++,
+            CancellationToken.None,
+            sendHeartbeats: (_, _) =>
+            {
+                started++;
+                return Task.CompletedTask;
+            });
+
+        // 3. Count the ping as a message and skip heartbeats.
+        Assert.Equal(WorkItemStreamOutcome.GracefulDrain, result.Outcome);
+        Assert.True(result.FirstMessageObserved);
+        Assert.Equal(1, firstMessages);
+        Assert.Same(ping, Assert.Single(received));
+        Assert.Equal(0, started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerHeartbeats_StopOnCloseOrSilentDisconnectAsync(bool silent)
+    {
+        // 1. Start the heartbeat loop and then close the stream or stop sending.
+        int timerArms = 0;
+        CancellationToken heartbeatToken = default;
+        async IAsyncEnumerable<P.WorkItem> Stream([EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return OpeningPing();
+            if (silent)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+        }
+
+        // 2. End the stream while the heartbeat is still waiting.
+        WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
+            (ct, _) => Stream(ct),
+            ShortTimeout,
+            _ => { },
+            null,
+            CancellationToken.None,
+            onSilentDisconnectTimerArmed: () => timerArms++,
+            sendHeartbeats: (_, ct) =>
+            {
+                heartbeatToken = ct;
+                return Task.Delay(Timeout.Infinite, ct);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 3. The opening ping restarts the timer but leaves the retry counters alone.
+        Assert.Equal(2, timerArms);
+        Assert.False(result.FirstMessageObserved);
+
+        // 4. Cleanup cancels the heartbeat and preserves the reason for closing.
+        Assert.True(heartbeatToken.IsCancellationRequested);
+        Assert.Equal(silent ? WorkItemStreamOutcome.SilentDisconnect : WorkItemStreamOutcome.GracefulDrain, result.Outcome);
+    }
+
     [Fact]
     public async Task HeartbeatDuringSettlementDrain_DoesNotCancelPendingReadAsync()
     {
-        // Arrange: the heartbeat is due before the recovery deadline and another handler is still running.
+        // 1. Start a drain while a handler is running and a read is pending.
+        CancellationToken heartbeatToken = default;
         using WorkItemStreamRecovery recovery = new(Timeout.InfiniteTimeSpan);
         recovery.StartWorkItem();
         recovery.StartWorkItem();
         TaskCompletionSource deliver = new(TaskCreationOptions.RunContinuationsAsynchronously);
         async IAsyncEnumerable<P.WorkItem> PendingRead([EnumeratorCancellation] CancellationToken ct)
         {
+            yield return OpeningPing();
             await deliver.Task.WaitAsync(ct);
             yield return new P.WorkItem { HealthPing = new P.HealthPing() };
             recovery.StopDispatching();
             await Task.Delay(Timeout.Infinite, ct);
         }
 
-        // Act
         Task<WorkItemStreamResult> consume = WorkItemStreamConsumer.ConsumeAsync(
-            (ct, _) => PendingRead(ct), ShortTimeout, _ => { }, null, CancellationToken.None, recovery: recovery);
+            (ct, _) => PendingRead(ct),
+            ShortTimeout,
+            _ => { },
+            null,
+            CancellationToken.None,
+            recovery: recovery,
+            sendHeartbeats: (_, ct) =>
+            {
+                heartbeatToken = ct;
+                return Task.Delay(Timeout.Infinite, ct);
+            });
         recovery.RequestRecovery();
         recovery.FinishWorkItem();
+
+        // 2. Keep the read and outgoing heartbeats alive during the drain.
         await Assert.ThrowsAsync<TimeoutException>(() => consume.WaitAsync(ShortTimeout + ShortTimeout));
+        Assert.True(heartbeatToken.CanBeCanceled);
+        Assert.False(heartbeatToken.IsCancellationRequested);
         deliver.SetResult();
         recovery.FinishWorkItem();
 
-        // Assert: the pending read survived the heartbeat timeout and delivered before the drain finished.
+        // 3. End the heartbeat loop when the last handler finishes.
         WorkItemStreamResult result = await consume.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(heartbeatToken.IsCancellationRequested);
         Assert.Equal(WorkItemStreamOutcome.SettlementFailure, result.Outcome);
         Assert.True(result.FirstMessageObserved);
     }
@@ -297,6 +420,15 @@ public class WorkItemStreamConsumerTests
     }
 
 #pragma warning disable CS1998 // Async method lacks 'await' operators
+    static P.WorkItem OpeningPing(TimeSpan? interval = null) => new()
+    {
+        HealthPing = new P.HealthPing
+        {
+            HeartbeatToken = "live",
+            HeartbeatInterval = Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan(interval ?? TimeSpan.FromSeconds(30)),
+        },
+    };
+
     static async IAsyncEnumerable<P.WorkItem> StreamWithReceipts(Action observe, bool yieldHealthyItem)
     {
         observe();

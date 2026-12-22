@@ -26,6 +26,8 @@ message ActivityRequest {
     int32 taskId = 5;
     TraceContext parentTraceContext = 6;
     map<string, string> tags = 7;
+    // The timestamp of the original TaskScheduled history event.
+    google.protobuf.Timestamp timestamp = 8;
 }
 
 message ActivityResponse {
@@ -183,6 +185,12 @@ message EntityOperationSignaledEvent {
     google.protobuf.Timestamp scheduledTime = 3;
     google.protobuf.StringValue input = 4;
     google.protobuf.StringValue targetInstanceId = 5; // used only within histories, null in messages
+
+    // Source ordering fields used during storage migration.
+    google.protobuf.StringValue parentInstanceId = 6;
+    google.protobuf.StringValue parentExecutionId = 7;
+    google.protobuf.Timestamp timestamp = 8;
+    google.protobuf.Timestamp predecessorTimestamp = 9;
 }
 
 message EntityOperationCalledEvent {
@@ -193,6 +201,10 @@ message EntityOperationCalledEvent {
     google.protobuf.StringValue parentInstanceId = 5;  // used only within messages, null in histories
     google.protobuf.StringValue parentExecutionId = 6;  // used only within messages, null in histories
     google.protobuf.StringValue targetInstanceId = 7; // used only within histories, null in messages
+
+    // Source ordering fields used during storage migration.
+    google.protobuf.Timestamp timestamp = 8;
+    google.protobuf.Timestamp predecessorTimestamp = 9;
 }
 
 message EntityLockRequestedEvent {
@@ -200,6 +212,11 @@ message EntityLockRequestedEvent {
     repeated string lockSet = 2;
     int32 position = 3;
     google.protobuf.StringValue parentInstanceId = 4; // used only within messages, null in histories 
+
+    // Source ordering fields used during storage migration.
+    google.protobuf.StringValue parentExecutionId = 5;
+    google.protobuf.Timestamp timestamp = 6;
+    google.protobuf.Timestamp predecessorTimestamp = 7;
 }
 
 message EntityOperationCompletedEvent {
@@ -378,6 +395,12 @@ message OrchestratorResponse {
     // Zero-based position of the current chunk within a chunked completion sequence.
     // This field is omitted for non-chunked completions.
     google.protobuf.Int32Value chunkIndex = 9 [deprecated=true];
+
+    // The number of completions already sent for this work item. It is 0 for the first completion and
+    // increases by one for each completion in an extended session. Every completion of a work item that
+    // is in an extended session must carry the current count, including completions sent with
+    // CompleteOrchestratorTask. A completion with the wrong count fails with NOT_FOUND.
+    int32 completionCount = 10;
 }
 
 message CreateInstanceRequest {
@@ -542,6 +565,32 @@ message RestartInstanceResponse {
     string instanceId = 1;
 }
 
+// Restarts an orchestration from the beginning with the source's original name
+// and input, without copying its history. When source and target IDs differ, the
+// clone's source lineage identifies sourceInstanceId (the immediate source), not
+// an earlier ancestor. Sub-orchestrations must not inherit this source lineage.
+// The backend stores lineage internally. This protocol does not expose it or
+// require SDKs to expose it. When IDs match, lineage follows the backend's
+// existing in-place restart behavior.
+message CloneInstanceRequest {
+    // Required, nonblank ID of the source orchestration.
+    string sourceInstanceId = 1;
+
+    // Required, nonblank target ID; may equal sourceInstanceId.
+    // Target conflicts follow the backend's existing instance-ID conflict behavior.
+    string newInstanceId = 2;
+
+    // Overrides the cloned orchestration's version when present. An explicit
+    // empty string selects an unversioned orchestration; absence preserves the
+    // backend's default restart behavior.
+    google.protobuf.StringValue version = 3;
+}
+
+message CloneInstanceResponse {
+    // The requested target instance ID.
+    string instanceId = 1;
+}
+
 message CreateTaskHubRequest {
     bool recreateIfExists = 1;
 }
@@ -641,6 +690,12 @@ message EntityBatchResult {
     repeated OperationInfo operationInfos = 6; // used only with DTS
     // Whether or not an entity state is required to complete the original EntityBatchRequest and none was provided.
     bool requiresState = 7;
+
+    // The number of completions already sent for this work item. It is 0 for the first completion and
+    // increases by one for each completion in an extended session. Every completion of a work item that
+    // is in an extended session must carry the current count, including completions sent with
+    // CompleteEntityTask. A completion with the wrong count fails with NOT_FOUND.
+    int32 completionCount = 8;
 }
 
 message EntityRequest {
@@ -733,6 +788,38 @@ message AbandonEntityTaskResponse {
     // Empty.
 }
 
+message ReleaseTaskWorkItemRequest {
+    string completionToken = 1;
+}
+
+message ReleaseTaskWorkItemResponse {
+    // Empty.
+}
+
+// Confirms that the service applied a completion. It gives the same guarantee as a successful
+// CompleteOrchestratorTask or CompleteEntityTask response.
+message ExtendedSessionAck {
+    // The number of history events stored for the instance's current execution
+    // after applying this completion. It is 0 after continue-as-new and for entities.
+    int32 historyEventCount = 1;
+}
+
+// A message on the stream of an extended-session completion.
+message CompleteTaskWithExtendedSessionResponse {
+    oneof response {
+        // Always the first message on the stream.
+        ExtendedSessionAck ack = 1;
+
+        // Sent while the service waits for new messages for the instance. A ping shows only that
+        // the connection is alive. It is not a sign of progress.
+        HealthPing healthPing = 2;
+
+        // One part of the next batch of new messages. A large batch is split into several chunks.
+        // The batch is complete only when the stream ends with an OK status.
+        HistoryChunk newMessages = 3;
+    }
+}
+
 message SkipGracefulOrchestrationTerminationsRequest {
     InstanceBatch instanceBatch = 1;
     google.protobuf.StringValue reason = 2;
@@ -759,6 +846,17 @@ service TaskHubSidecarService {
 
     // Restarts an orchestration instance.
     rpc RestartInstance(RestartInstanceRequest) returns (RestartInstanceResponse);
+
+    // Clones an orchestration to an explicit target instance ID.
+    // Errors:
+    // - INVALID_ARGUMENT: either ID is empty or whitespace-only.
+    // - NOT_FOUND: the source instance does not exist.
+    // - UNIMPLEMENTED: cloning or the requested version behavior is unsupported.
+    // Return these errors before scheduling or creating any orchestration.
+    // Options must not be ignored, and callers and servers must not fall back
+    // to RestartInstance. Servers without this RPC return UNIMPLEMENTED without
+    // invoking RestartInstance.
+    rpc CloneInstance(CloneInstanceRequest) returns (CloneInstanceResponse);
 
     // Waits for an orchestration instance to reach a running or completion state.
     rpc WaitForInstanceStart(GetInstanceRequest) returns (GetInstanceResponse);
@@ -787,9 +885,34 @@ service TaskHubSidecarService {
     rpc PurgeInstances(PurgeInstancesRequest) returns (PurgeInstancesResponse);
 
     rpc GetWorkItems(GetWorkItemsRequest) returns (stream WorkItem);
+
+    // Send a heartbeat for one GetWorkItems stream using its token.
+    rpc SendWorkerHeartbeat(WorkerHeartbeatRequest) returns (WorkerHeartbeatResponse);
+
     rpc CompleteActivityTask(ActivityResponse) returns (CompleteTaskResponse);
     rpc CompleteOrchestratorTask(OrchestratorResponse) returns (CompleteTaskResponse);
     rpc CompleteEntityTask(EntityBatchResult) returns (CompleteTaskResponse);
+
+    // Completes an orchestration work item and keeps it in an extended session, so the worker can keep
+    // the orchestration in memory and receive only new messages.
+    // - The first message is an ack. After the ack, the completion is applied.
+    // - The service then sends health pings until new messages arrive, sends them as one batch of
+    //   newMessages chunks, and ends the stream with OK. The worker must not run a batch until the
+    //   stream ends with OK. If the stream fails after some chunks, the worker discards them, and the
+    //   service delivers the messages again later.
+    // - The service can end the stream after the ack without a batch, for example after a terminal
+    //   completion or when the session is idle for too long. The work item is then no longer owned.
+    // - The worker continues the session by calling this RPC again with the same completionToken and
+    //   completionCount increased by one. It ends the session with ReleaseTaskOrchestratorWorkItem.
+    // - If the call fails before the ack and the outcome is unknown, the worker abandons the work item.
+    //   If the stream fails after the ack, the worker releases it.
+    // - UNIMPLEMENTED means that the service does not support extended sessions. Only in that case may
+    //   the worker send the same result with CompleteOrchestratorTask instead.
+    rpc CompleteOrchestratorTaskWithExtendedSession(OrchestratorResponse) returns (stream CompleteTaskWithExtendedSessionResponse);
+
+    // Completes an entity work item and keeps it in an extended session. It follows the same rules as
+    // CompleteOrchestratorTaskWithExtendedSession. The session ends with ReleaseTaskEntityWorkItem.
+    rpc CompleteEntityTaskWithExtendedSession(EntityBatchResult) returns (stream CompleteTaskWithExtendedSessionResponse);
 
     // Gets the history of an orchestration instance as a stream of events.
     rpc StreamInstanceHistory(StreamInstanceHistoryRequest) returns (stream HistoryChunk);
@@ -820,6 +943,15 @@ service TaskHubSidecarService {
 
     // Abandon an entity work item
     rpc AbandonTaskEntityWorkItem(AbandonEntityTaskRequest) returns (AbandonEntityTaskResponse);
+
+    // Ends the extended session of an orchestration work item after its last completion was acknowledged.
+    // New messages for the instance are then dispatched as a normal work item with the full history.
+    // Releasing a work item that is no longer active succeeds and does nothing.
+    rpc ReleaseTaskOrchestratorWorkItem(ReleaseTaskWorkItemRequest) returns (ReleaseTaskWorkItemResponse);
+
+    // Ends the extended session of an entity work item. It follows the same rules as
+    // ReleaseTaskOrchestratorWorkItem.
+    rpc ReleaseTaskEntityWorkItem(ReleaseTaskWorkItemRequest) returns (ReleaseTaskWorkItemResponse);
 
     // "Skip" graceful termination of orchestrations by immediately changing their status in storage to "terminated".
     // Note that a maximum of 500 orchestrations can be terminated at a time using this method.
@@ -853,6 +985,12 @@ enum WorkerCapability {
     // Work items may contain URI references instead of inline data, and the worker must fetch them.
     // This avoids message size limits and reduces network overhead.
     WORKER_CAPABILITY_LARGE_PAYLOADS = 3;
+
+    // If the first GetWorkItems message is not a HealthPing with a nonempty token
+    // and a positive interval, process it normally and continue without heartbeats.
+    // Otherwise, use the token and interval from that opening ping.
+    // Send heartbeats at this interval until the stream closes, even while busy or draining.
+    WORKER_CAPABILITY_HEARTBEAT = 4;
 }
 
 message WorkItemFilters {
@@ -890,8 +1028,33 @@ message CompleteTaskResponse {
     // No payload
 }
 
+// Only the opening ping on a GetWorkItems stream with WORKER_CAPABILITY_HEARTBEAT
+// sets these fields. Keep both values when later pings are empty.
+// Pings in CompleteTaskWithExtendedSessionResponse do not start heartbeats.
 message HealthPing {
-    // No payload
+    // The service issues a fresh opaque token for each GetWorkItems stream,
+    // even when the same worker reconnects.
+    string heartbeatToken = 1;
+
+    // Call SendWorkerHeartbeat at this interval until GetWorkItems closes,
+    // even while processing work or draining.
+    google.protobuf.Duration heartbeatInterval = 2;
+}
+
+// Send the same "taskhub" and "workerid" gRPC metadata as GetWorkItems.
+// Match the worker ID exactly. If GetWorkItems omitted "workerid", omit it here too.
+message WorkerHeartbeatRequest {
+    // Echo the token from the opening HealthPing. Never reuse it after reconnecting.
+    string heartbeatToken = 1;
+}
+
+message WorkerHeartbeatResponse {
+    // True if this server recorded the heartbeat. False means it found no live
+    // stream matching the task hub, worker ID and token. Another server may own it.
+    // If the RPC fails, the worker cannot tell whether the heartbeat was recorded.
+    // After a false response or an RPC failure, keep sending at heartbeatInterval
+    // while GetWorkItems stays open. Neither result alone should trigger a reconnect.
+    bool accepted = 1;
 }
 
 message StreamInstanceHistoryRequest {

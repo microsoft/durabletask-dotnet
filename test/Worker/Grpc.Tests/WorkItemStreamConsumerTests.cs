@@ -154,6 +154,39 @@ public class WorkItemStreamConsumerTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(-1000)]
+    public async Task WorkerHeartbeats_NonPositiveIntervalCountsAsRegularPingAsync(int intervalMilliseconds)
+    {
+        // 1. Send a token with a zero or negative interval.
+        P.WorkItem ping = OpeningPing(TimeSpan.FromMilliseconds(intervalMilliseconds));
+        List<P.WorkItem> received = [];
+        int firstMessages = 0;
+        int started = 0;
+
+        // 2. Close the stream right after the ping.
+        WorkItemStreamResult result = await WorkItemStreamConsumer.ConsumeAsync(
+            (_, _) => StreamOf(ping),
+            ShortTimeout,
+            received.Add,
+            () => firstMessages++,
+            CancellationToken.None,
+            sendHeartbeats: (_, _) =>
+            {
+                started++;
+                return Task.CompletedTask;
+            });
+
+        // 3. Count the ping as a message and skip heartbeats.
+        Assert.Equal(WorkItemStreamOutcome.GracefulDrain, result.Outcome);
+        Assert.True(result.FirstMessageObserved);
+        Assert.Equal(1, firstMessages);
+        Assert.Same(ping, Assert.Single(received));
+        Assert.Equal(0, started);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task WorkerHeartbeats_StopOnCloseOrSilentDisconnectAsync(bool silent)
@@ -387,12 +420,12 @@ public class WorkItemStreamConsumerTests
     }
 
 #pragma warning disable CS1998 // Async method lacks 'await' operators
-    static P.WorkItem OpeningPing() => new()
+    static P.WorkItem OpeningPing(TimeSpan? interval = null) => new()
     {
         HealthPing = new P.HealthPing
         {
             HeartbeatToken = "live",
-            HeartbeatInterval = Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan(TimeSpan.FromSeconds(30)),
+            HeartbeatInterval = Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan(interval ?? TimeSpan.FromSeconds(30)),
         },
     };
 

@@ -127,7 +127,8 @@ internal static class WorkItemStreamConsumer
             await foreach (P.WorkItem workItem in openStream(tokenSource.Token, ObserveMessage).ConfigureAwait(false))
             {
                 if (!firstMessageObserved && heartbeats is null && sendHeartbeats is not null &&
-                    workItem.HealthPing is { HeartbeatToken.Length: > 0, HeartbeatInterval: not null } ping)
+                    workItem.HealthPing is { HeartbeatToken.Length: > 0 } ping &&
+                    ping.HeartbeatInterval is { Seconds: > 0 } or { Seconds: 0, Nanos: > 0 })
                 {
                     // The stream can fail right after the opening ping. Keep the retry counters until the next message.
                     ArmSilentDisconnectTimer();

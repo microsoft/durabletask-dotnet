@@ -34,7 +34,7 @@ public sealed class DurableTaskAttribute : Attribute
     public TaskName Name { get; }
 
     /// <summary>
-    /// Gets or sets the version of the durable task. Multiple classes may declare the same
+    /// Gets or sets the literal version of the durable task. Multiple classes may declare the same
     /// <see cref="Name"/> as long as each declares a unique <see cref="Version"/>.
     /// </summary>
     /// <remarks>
@@ -48,4 +48,14 @@ public sealed class DurableTaskAttribute : Attribute
     /// </para>
     /// </remarks>
     public string? Version { get; set; }
+
+    /// <summary>
+    /// Gets or sets the comma-separated versions under which to register the durable task.
+    /// </summary>
+    /// <remarks>
+    /// Do not combine a non-empty list with a non-empty <see cref="Version"/>.
+    /// Entries are trimmed, empty entries are ignored, whitespace-only entries are rejected,
+    /// and duplicates are coalesced case-insensitively. Entities ignore this property.
+    /// </remarks>
+    public string? Versions { get; set; }
 }

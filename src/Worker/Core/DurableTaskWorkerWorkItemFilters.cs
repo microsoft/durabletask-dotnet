@@ -1,6 +1,8 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using Microsoft.DurableTask.Abstractions;
+
 namespace Microsoft.DurableTask.Worker;
 
 /// <summary>
@@ -27,6 +29,8 @@ public class DurableTaskWorkerWorkItemFilters
     /// </summary>
     public IReadOnlyList<EntityFilter> Entities { get; set; } = [];
 
+    internal string? UnmatchedCurrentOrOlderVersion { get; set; }
+
     /// <summary>
     /// Creates a new instance of the <see cref="DurableTaskWorkerWorkItemFilters"/> class.
     /// </summary>
@@ -43,6 +47,10 @@ public class DurableTaskWorkerWorkItemFilters
             workerOptions?.Versioning?.MatchStrategy == DurableTaskWorkerOptions.VersionMatchStrategy.Strict
                 ? [workerOptions.Versioning.Version ?? string.Empty]
                 : null;
+        string? maximumVersion =
+            workerOptions?.Versioning?.MatchStrategy == DurableTaskWorkerOptions.VersionMatchStrategy.CurrentOrOlder
+                ? workerOptions.Versioning.Version ?? string.Empty
+                : null;
 
         // Orchestration filters group registrations by logical name and emit the concrete distinct
         // version set actually registered (treating null/unversioned as ""). Strict mode overrides
@@ -55,34 +63,27 @@ public class DurableTaskWorkerWorkItemFilters
         // worker would then reject after the fact.
         List<OrchestrationFilter> orchestrationFilters = registry.OrchestratorsByVersion
             .GroupBy(orchestration => orchestration.Key.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(group =>
-            {
-                IReadOnlyList<string> versions = strictWorkerVersions ?? GetFilterVersions(group.Select(entry => entry.Key.Version));
-
-                return new OrchestrationFilter
-                {
-                    Name = group.Key,
-                    Versions = versions,
-                };
-            })
+            .Select(group => (group.Key, Versions: strictWorkerVersions ?? GetFilterVersions(group.Select(entry => entry.Key.Version))))
+            .Where(filter => filter.Versions is not null)
+            .Select(filter => new OrchestrationFilter(filter.Key, filter.Versions))
             .ToList();
 
         List<ActivityFilter> activityFilters = registry.ActivitiesByVersion
             .GroupBy(activity => activity.Key.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(group =>
-            {
-                IReadOnlyList<string> versions = strictWorkerVersions ?? GetFilterVersions(group.Select(entry => entry.Key.Version));
-
-                return new ActivityFilter
-                {
-                    Name = group.Key,
-                    Versions = versions,
-                };
-            })
+            .Select(group => (group.Key, Versions: strictWorkerVersions ?? GetFilterVersions(group.Select(entry => entry.Key.Version))))
+            .Where(filter => filter.Versions is not null)
+            .Select(filter => new ActivityFilter(filter.Key, filter.Versions))
             .ToList();
+
+        bool noEligibleTasks = maximumVersion is not null
+            && orchestrationFilters.Count == 0
+            && activityFilters.Count == 0
+            && registry.Entities.Count == 0
+            && (registry.OrchestratorsByVersion.Count != 0 || registry.ActivitiesByVersion.Count != 0);
 
         return new DurableTaskWorkerWorkItemFilters
         {
+            UnmatchedCurrentOrOlderVersion = noEligibleTasks ? maximumVersion : null,
             Orchestrations = orchestrationFilters,
             Activities = activityFilters,
             Entities = registry.Entities.Select(entity => new EntityFilter
@@ -92,7 +93,7 @@ public class DurableTaskWorkerWorkItemFilters
             }).ToList(),
         };
 
-        static IReadOnlyList<string> GetFilterVersions(IEnumerable<string?> versions)
+        IReadOnlyList<string>? GetFilterVersions(IEnumerable<string?> versions)
         {
             // Normalize null to "" so an unversioned registration appears consistently.
             string[] normalized = versions
@@ -110,7 +111,17 @@ public class DurableTaskWorkerWorkItemFilters
                 return [];
             }
 
-            return normalized;
+            if (maximumVersion is null)
+            {
+                return normalized;
+            }
+
+            string[] eligible = normalized
+                .Where(version => TaskOrchestrationVersioningUtils.CompareVersions(version, maximumVersion) <= 0)
+                .ToArray();
+
+            // An empty version list would match every version, not zero versions.
+            return eligible.Length == 0 ? null : eligible;
         }
     }
 

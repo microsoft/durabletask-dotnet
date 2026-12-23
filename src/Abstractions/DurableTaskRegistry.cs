@@ -149,16 +149,42 @@ public sealed partial class DurableTaskRegistry
         Check.NotDefault(name);
         Check.NotNull(factory);
 
-        TaskVersionKey key = new(name, version);
-        if (this.ActivitiesByVersion.ContainsKey(key))
+        CheckRegistrationAvailable(this.ActivitiesByVersion, name, version);
+        this.ActivitiesByVersion.Add(new(name, version), factory);
+        return this;
+    }
+
+    static void CheckRegistrationAvailable<TTask>(
+        IDictionary<TaskVersionKey, Func<IServiceProvider, TTask>> registrations, TaskName name, TaskVersion version)
+    {
+        if (registrations.ContainsKey(new(name, version)))
         {
             string message = string.IsNullOrEmpty(version.Version)
-                ? $"An {nameof(ITaskActivity)} named '{name}' is already added."
-                : $"An {nameof(ITaskActivity)} named '{name}' with version '{version.Version}' is already added.";
+                ? $"An {typeof(TTask).Name} named '{name}' is already added."
+                : $"An {typeof(TTask).Name} named '{name}' with version '{version.Version}' is already added.";
             throw new ArgumentException(message, nameof(name));
         }
+    }
 
-        this.ActivitiesByVersion.Add(key, factory);
+    /// <summary>
+    /// Registers an activity factory under every supplied version. This is the shared fan-out used by the
+    /// type- and singleton-based registration overloads so that a class declaring multiple versions via
+    /// <see cref="DurableTaskAttribute.Versions"/> is registered once per declared version.
+    /// </summary>
+    DurableTaskRegistry AddActivityAllVersions(
+        TaskName name, IReadOnlyList<TaskVersion> versions, Func<IServiceProvider, ITaskActivity> factory)
+    {
+        Check.NotDefault(name);
+        foreach (TaskVersion version in versions)
+        {
+            CheckRegistrationAvailable(this.ActivitiesByVersion, name, version);
+        }
+
+        foreach (TaskVersion version in versions)
+        {
+            this.ActivitiesByVersion.Add(new(name, version), factory);
+        }
+
         return this;
     }
 }

@@ -55,16 +55,8 @@ public partial class DurableTaskRegistry
         Check.NotDefault(name);
         Check.NotNull(factory);
 
-        TaskVersionKey key = new(name, version);
-        if (this.OrchestratorsByVersion.ContainsKey(key))
-        {
-            string message = string.IsNullOrEmpty(version.Version)
-                ? $"An {nameof(ITaskOrchestrator)} named '{name}' is already added."
-                : $"An {nameof(ITaskOrchestrator)} named '{name}' with version '{version.Version}' is already added.";
-            throw new ArgumentException(message, nameof(name));
-        }
-
-        this.OrchestratorsByVersion.Add(key, _ => factory());
+        CheckRegistrationAvailable(this.OrchestratorsByVersion, name, version);
+        this.OrchestratorsByVersion.Add(new(name, version), _ => factory());
         return this;
     }
 
@@ -95,9 +87,9 @@ public partial class DurableTaskRegistry
     {
         // TODO: Compile a constructor expression for performance.
         Check.ConcreteType<ITaskOrchestrator>(type);
-        return this.AddOrchestrator(
+        return this.AddOrchestratorAllVersions(
             name,
-            type.GetDurableTaskVersion(),
+            type.GetDurableTaskVersions(),
             () => (ITaskOrchestrator)Activator.CreateInstance(type));
     }
 
@@ -109,7 +101,8 @@ public partial class DurableTaskRegistry
     public DurableTaskRegistry AddOrchestrator(Type type)
     {
         Check.ConcreteType<ITaskOrchestrator>(type);
-        return this.AddOrchestrator(type.GetTaskName(), type.GetDurableTaskVersion(), () => (ITaskOrchestrator)Activator.CreateInstance(type));
+        return this.AddOrchestratorAllVersions(
+            type.GetTaskName(), type.GetDurableTaskVersions(), () => (ITaskOrchestrator)Activator.CreateInstance(type));
     }
 
     /// <summary>
@@ -140,7 +133,7 @@ public partial class DurableTaskRegistry
     public DurableTaskRegistry AddOrchestrator(TaskName name, ITaskOrchestrator orchestrator)
     {
         Check.NotNull(orchestrator);
-        return this.AddOrchestrator(name, orchestrator.GetType().GetDurableTaskVersion(), () => orchestrator);
+        return this.AddOrchestratorAllVersions(name, orchestrator.GetType().GetDurableTaskVersions(), () => orchestrator);
     }
 
     /// <summary>
@@ -151,9 +144,9 @@ public partial class DurableTaskRegistry
     public DurableTaskRegistry AddOrchestrator(ITaskOrchestrator orchestrator)
     {
         Check.NotNull(orchestrator);
-        return this.AddOrchestrator(
+        return this.AddOrchestratorAllVersions(
             orchestrator.GetType().GetTaskName(),
-            orchestrator.GetType().GetDurableTaskVersion(),
+            orchestrator.GetType().GetDurableTaskVersions(),
             () => orchestrator);
     }
 
@@ -301,5 +294,28 @@ public partial class DurableTaskRegistry
             orchestrator(context);
             return CompletedNullTask;
         });
+    }
+
+    /// <summary>
+    /// Registers an orchestrator factory under every supplied version. This is the shared fan-out used by the
+    /// type- and singleton-based registration overloads so that a class declaring multiple versions via
+    /// <see cref="DurableTaskAttribute.Versions"/> is registered once per declared version.
+    /// </summary>
+    DurableTaskRegistry AddOrchestratorAllVersions(
+        TaskName name, IReadOnlyList<TaskVersion> versions, Func<ITaskOrchestrator> factory)
+    {
+        Check.NotDefault(name);
+        foreach (TaskVersion version in versions)
+        {
+            CheckRegistrationAvailable(this.OrchestratorsByVersion, name, version);
+        }
+
+        Func<IServiceProvider, ITaskOrchestrator> registration = _ => factory();
+        foreach (TaskVersion version in versions)
+        {
+            this.OrchestratorsByVersion.Add(new(name, version), registration);
+        }
+
+        return this;
     }
 }

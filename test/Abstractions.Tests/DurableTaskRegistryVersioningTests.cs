@@ -226,6 +226,59 @@ public class DurableTaskRegistryVersioningTests
         act.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
     }
 
+    [Fact]
+    public void AddOrchestrator_MultiVersionAttribute_RegistersUnderEachVersion()
+    {
+        // Arrange
+        DurableTaskRegistry registry = new();
+
+        // Act
+        registry.AddOrchestrator<MultiVersionWorkflow>();
+
+        // Assert — a single class declaring "v1,v2" is registered once per declared version.
+        registry.OrchestratorsByVersion.Keys.Should().BeEquivalentTo(new[]
+        {
+            new TaskVersionKey("MultiVersionWorkflow", "v1"),
+            new TaskVersionKey("MultiVersionWorkflow", "v2"),
+        });
+    }
+
+    [Fact]
+    public void AddActivity_MultiVersionAttribute_RegistersUnderEachVersion()
+    {
+        // Arrange
+        DurableTaskRegistry registry = new();
+
+        // Act
+        registry.AddActivity<MultiVersionActivity>();
+
+        // Assert
+        registry.ActivitiesByVersion.Keys.Should().BeEquivalentTo(new[]
+        {
+            new TaskVersionKey("MultiVersionActivity", "v1"),
+            new TaskVersionKey("MultiVersionActivity", "v2"),
+        });
+    }
+
+    [Fact]
+    public void MultiVersionRegistration_CollisionLeavesRegistryUnchanged()
+    {
+        // Arrange
+        DurableTaskRegistry registry = new();
+        registry.AddOrchestrator("MultiVersionWorkflow", new TaskVersion("v2"), () => Mock.Of<ITaskOrchestrator>());
+        registry.AddActivity("MultiVersionActivity", new TaskVersion("v2"), () => Mock.Of<ITaskActivity>());
+
+        // Act
+        Action addOrchestrator = () => registry.AddOrchestrator<MultiVersionWorkflow>();
+        Action addActivity = () => registry.AddActivity<MultiVersionActivity>();
+
+        // Assert
+        addOrchestrator.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
+        addActivity.Should().ThrowExactly<ArgumentException>().WithParameterName("name");
+        registry.OrchestratorsByVersion.Keys.Should().ContainSingle().Which.Version.Should().Be("v2");
+        registry.ActivitiesByVersion.Keys.Should().ContainSingle().Which.Version.Should().Be("v2");
+    }
+
     [DurableTask("ShippingWorkflow", Version = "v1")]
     sealed class ShippingWorkflowV1 : TaskOrchestrator<string, string>
     {
@@ -306,5 +359,19 @@ public class DurableTaskRegistryVersioningTests
 
         public override Task<string> RunAsync(TaskActivityContext context, string input)
             => Task.FromResult(this.marker);
+    }
+
+    [DurableTask("MultiVersionWorkflow", Versions = "v1,v2")]
+    sealed class MultiVersionWorkflow : TaskOrchestrator<string, string>
+    {
+        public override Task<string> RunAsync(TaskOrchestrationContext context, string input)
+            => Task.FromResult(input);
+    }
+
+    [DurableTask("MultiVersionActivity", Versions = "v1,v2")]
+    sealed class MultiVersionActivity : TaskActivity<string, string>
+    {
+        public override Task<string> RunAsync(TaskActivityContext context, string input)
+            => Task.FromResult(input);
     }
 }

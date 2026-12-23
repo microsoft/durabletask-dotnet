@@ -34,7 +34,7 @@ public readonly record struct EntityInstanceId
         int length = this.ToString().Length;
         if (length > MaxInstanceIdLength)
         {
-            throw new ArgumentException($"entity instance ids may not exceed 100 characters in length, actual length {length}.");
+            throw new ArgumentException($"entity instance ids may not exceed {MaxInstanceIdLength} characters in length, actual length {length}.");
         }
     }
 

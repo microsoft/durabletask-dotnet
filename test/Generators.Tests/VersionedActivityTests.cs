@@ -137,6 +137,71 @@ internal static DurableTaskRegistry AddAllGeneratedTasks(this DurableTaskRegistr
     }
 
     [Fact]
+    public Task Standalone_InvalidVersionArguments_ReportsDiagnosticsAndSkipsInvalidTasks()
+    {
+        // Arrange
+        string code = """
+            using System.Threading.Tasks;
+            using Microsoft.DurableTask;
+
+            [DurableTask(Version = "v1", {|#0:Versions = "v2,v3"|})]
+            class ConflictingWorkflow : TaskOrchestrator<int, string>
+            {
+                public override Task<string> RunAsync(TaskOrchestrationContext context, int input) => Task.FromResult(string.Empty);
+            }
+
+            [DurableTask({|#1:Versions = "v1, ,v2"|})]
+            class InvalidActivity : TaskActivity<int, string>
+            {
+                public override Task<string> RunAsync(TaskActivityContext context, int input) => Task.FromResult(string.Empty);
+            }
+
+            [DurableTask]
+            class ValidActivity : TaskActivity<int, string>
+            {
+                public override Task<string> RunAsync(TaskActivityContext context, int input) => Task.FromResult(string.Empty);
+            }
+            """;
+
+        string expectedOutput = TestHelpers.WrapAndFormat(
+            GeneratedClassName,
+            methodList: @"
+/// <summary>
+/// Calls the <see cref=""ValidActivity""/> activity.
+/// </summary>
+/// <inheritdoc cref=""TaskOrchestrationContext.CallActivityAsync(TaskName, object?, TaskOptions?)""/>
+public static Task<string> CallValidActivityAsync(this TaskOrchestrationContext ctx, int input, TaskOptions? options = null)
+{
+    return ctx.CallActivityAsync<string>(""ValidActivity"", input, options);
+}
+
+internal static DurableTaskRegistry AddAllGeneratedTasks(this DurableTaskRegistry builder)
+{
+    builder.AddActivity<ValidActivity>();
+    return builder;
+}");
+
+        // Act and assert: both invalid declarations are diagnosed, and only the valid task is emitted.
+        return new CSharpSourceGeneratorVerifier<DurableTaskSourceGenerator>.Test
+        {
+            TestState =
+            {
+                Sources = { code },
+                GeneratedSources =
+                {
+                    (typeof(DurableTaskSourceGenerator), GeneratedFileName, SourceText.From(expectedOutput, System.Text.Encoding.UTF8, SourceHashAlgorithm.Sha256)),
+                },
+                ExpectedDiagnostics =
+                {
+                    new DiagnosticResult("DURABLE3006", DiagnosticSeverity.Error).WithLocation(0).WithArguments("ConflictingWorkflow"),
+                    new DiagnosticResult("DURABLE3005", DiagnosticSeverity.Error).WithLocation(1).WithArguments("InvalidActivity"),
+                },
+                AdditionalReferences = { typeof(TaskActivityContext).Assembly },
+            },
+        }.RunAsync();
+    }
+
+    [Fact]
     public Task Standalone_MultiVersionedActivities_GenerateVersionQualifiedHelpersOnly()
     {
         string code = @"

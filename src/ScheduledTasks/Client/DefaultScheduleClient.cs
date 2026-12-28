@@ -105,6 +105,11 @@ class DefaultScheduleClient : ScheduleClient
                 NextRunAt = state.NextRunAt,
             };
         }
+        catch (ScheduleNotFoundException)
+        {
+            // a missing schedule is an expected outcome that callers handle. No need to log this.
+            throw;
+        }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             // the operation was cancelled as requested. No need to log this.

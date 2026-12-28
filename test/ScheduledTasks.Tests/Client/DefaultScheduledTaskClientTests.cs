@@ -14,7 +14,7 @@ public class DefaultScheduledTaskClientTests
 {
     readonly Mock<DurableTaskClient> durableTaskClient;
     readonly Mock<DurableEntityClient> entityClient;
-    readonly ILogger logger;
+    readonly TestLogger logger;
     readonly DefaultScheduledTaskClient client;
 
     public DefaultScheduledTaskClientTests()
@@ -200,6 +200,24 @@ public class DefaultScheduledTaskClientTests
 
         // Assert
         Assert.Null(description);
+        Assert.DoesNotContain(this.logger.Logs, log => log.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task GetScheduleAsync_WhenEntityLookupFails_LogsErrorAndThrows()
+    {
+        // Arrange
+        string scheduleId = "test-schedule";
+
+        this.entityClient
+            .Setup(x => x.GetEntityAsync<ScheduleState>(
+                It.IsAny<EntityInstanceId>(),
+                It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("backend unavailable"));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => this.client.GetScheduleAsync(scheduleId));
+        Assert.Contains(this.logger.Logs, log => log.Level == LogLevel.Error);
     }
 
     [Fact]

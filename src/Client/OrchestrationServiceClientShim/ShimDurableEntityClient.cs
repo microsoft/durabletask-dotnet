@@ -7,6 +7,8 @@ using DurableTask.Core.Entities;
 using DurableTask.Core.Tracing;
 using Microsoft.DurableTask.Client.Entities;
 using Microsoft.DurableTask.Entities;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Microsoft.DurableTask.Client.OrchestrationServiceClientShim;
 
@@ -18,9 +20,12 @@ namespace Microsoft.DurableTask.Client.OrchestrationServiceClientShim;
 /// </remarks>
 /// <param name="name">The name of this client.</param>
 /// <param name="options">The client options..</param>
-class ShimDurableEntityClient(string name, ShimDurableTaskClientOptions options) : DurableEntityClient(name)
+/// <param name="logger">The logger, or <c>null</c> to disable logging.</param>
+class ShimDurableEntityClient(string name, ShimDurableTaskClientOptions options, ILogger? logger = null)
+    : DurableEntityClient(name)
 {
     readonly ShimDurableTaskClientOptions options = Check.NotNull(options);
+    readonly ILogger logger = logger ?? NullLogger.Instance;
 
     EntityBackendQueries Queries => this.options.Entities.Queries!;
 
@@ -81,11 +86,14 @@ class ShimDurableEntityClient(string name, ShimDurableTaskClientOptions options)
         Check.NotNullOrEmpty(id.Name);
         Check.NotNull(id.Key);
 
+        string instanceId = id.ToString();
+        this.logger.WarnIfEntityInstanceIdTooLong(instanceId);
+
         DateTimeOffset? scheduledTime = options?.SignalTime;
         string? serializedInput = this.Converter.Serialize(input);
 
         EntityMessageEvent eventToSend = ClientEntityHelpers.EmitOperationSignal(
-            new OrchestrationInstance() { InstanceId = id.ToString() },
+            new OrchestrationInstance() { InstanceId = instanceId },
             Guid.NewGuid(),
             operationName,
             serializedInput,

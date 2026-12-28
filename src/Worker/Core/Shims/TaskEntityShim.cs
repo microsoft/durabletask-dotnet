@@ -39,7 +39,7 @@ class TaskEntityShim : DTCore.Entities.TaskEntity
         this.taskEntity = Check.NotNull(taskEntity);
         this.entityId = new EntityInstanceId(entityId.Name, entityId.Key);
         this.state = new StateShim(dataConverter);
-        this.context = new ContextShim(this.entityId, dataConverter);
+        this.context = new ContextShim(this.entityId, dataConverter, logger);
         this.operation = new OperationShim(this);
         this.logger = logger;
     }
@@ -181,16 +181,18 @@ class TaskEntityShim : DTCore.Entities.TaskEntity
     {
         readonly EntityInstanceId entityInstanceId;
         readonly DataConverter dataConverter;
+        readonly ILogger logger;
 
         List<OperationAction> operationActions;
         int checkpointPosition;
 
         DistributedTraceContext? parentTraceContext;
 
-        public ContextShim(EntityInstanceId entityInstanceId, DataConverter dataConverter)
+        public ContextShim(EntityInstanceId entityInstanceId, DataConverter dataConverter, ILogger logger)
         {
             this.entityInstanceId = entityInstanceId;
             this.dataConverter = dataConverter;
+            this.logger = logger;
             this.operationActions = new List<OperationAction>();
         }
 
@@ -226,9 +228,12 @@ class TaskEntityShim : DTCore.Entities.TaskEntity
         {
             Check.NotDefault(id);
 
+            string instanceId = id.ToString();
+            this.logger.WarnIfEntityInstanceIdTooLong(instanceId);
+
             this.operationActions.Add(new SendSignalOperationAction()
             {
-                InstanceId = id.ToString(),
+                InstanceId = instanceId,
                 Name = operationName,
                 Input = this.dataConverter.Serialize(input),
                 ScheduledTime = options?.SignalTime?.UtcDateTime,

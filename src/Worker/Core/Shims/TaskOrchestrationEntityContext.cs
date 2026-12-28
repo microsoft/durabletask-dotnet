@@ -210,6 +210,8 @@ sealed partial class TaskOrchestrationContextWrapper
 
             if (!this.wrapper.IsReplaying)
             {
+                this.wrapper.logger.WarnIfEntityInstanceIdTooLong(instanceId);
+
                 // this.Config.TraceHelper.SendingEntityMessage(
                 //    this.InstanceId,
                 //    this.ExecutionId,

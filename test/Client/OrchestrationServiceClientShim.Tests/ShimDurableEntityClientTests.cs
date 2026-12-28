@@ -10,6 +10,7 @@ using FluentAssertions.Execution;
 using Microsoft.DurableTask.Client.Entities;
 using Microsoft.DurableTask.Converters;
 using Microsoft.DurableTask.Entities;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.DurableTask.Client.OrchestrationServiceClientShim.Tests;
 
@@ -322,6 +323,27 @@ public class ShimDurableEntityClientTests
         this.client.Verify(x => x.SendTaskOrchestrationMessageAsync(It.IsNotNull<TaskMessage>()), Times.Once());
     }
 
+    [Theory]
+    [InlineData(100, false)]
+    [InlineData(101, true)]
+    public async Task SignalEntityAsync_LongInstanceId_LogsWarning(int instanceIdLength, bool expectWarning)
+    {
+        // Arrange
+        EntityInstanceId id = new("test", new string('k', instanceIdLength - "@test@".Length));
+        this.client.Setup(x => x.SendTaskOrchestrationMessageAsync(It.IsNotNull<TaskMessage>()))
+            .Returns(Task.CompletedTask);
+        TestLogger logger = new();
+        ShimDurableEntityClient client = this.CreateEntityClient(logger);
+
+        // Act
+        await client.SignalEntityAsync(id, "op");
+
+        // Assert
+        logger.Logs.Where(l => l.Level == LogLevel.Warning && l.Message.Contains(id.ToString()))
+            .Should().HaveCount(expectWarning ? 1 : 0);
+        this.client.Verify(x => x.SendTaskOrchestrationMessageAsync(It.IsNotNull<TaskMessage>()), Times.Once());
+    }
+
     static EntityBackendQueries.EntityMetadata CreateCoreMetadata(int i, object? state = null)
     {
         return new()
@@ -350,7 +372,7 @@ public class ShimDurableEntityClientTests
         actual.State.Should().Be(state);
     }
 
-    ShimDurableEntityClient CreateEntityClient()
+    ShimDurableEntityClient CreateEntityClient(ILogger? logger = null)
     {
         ShimDurableTaskClientOptions options = new()
         {
@@ -359,6 +381,6 @@ public class ShimDurableEntityClientTests
             Entities = { Queries = this.query.Object, },
         };
 
-        return new ShimDurableEntityClient("test", options);
+        return new ShimDurableEntityClient("test", options, logger);
     }
 }

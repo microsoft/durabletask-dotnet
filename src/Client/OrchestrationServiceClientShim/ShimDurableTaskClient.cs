@@ -12,6 +12,7 @@ using DurableTask.Core.Query;
 using Microsoft.DurableTask.Client;
 using Microsoft.DurableTask.Client.Entities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Core = DurableTask.Core;
 using CoreOrchestrationQuery = DurableTask.Core.Query.OrchestrationQuery;
@@ -26,7 +27,9 @@ namespace Microsoft.DurableTask.Client.OrchestrationServiceClientShim;
 /// </remarks>
 /// <param name="name">The name of the client.</param>
 /// <param name="options">The client options.</param>
-class ShimDurableTaskClient(string name, ShimDurableTaskClientOptions options) : DurableTaskClient(name)
+/// <param name="logger">The logger, or <c>null</c> to disable logging.</param>
+class ShimDurableTaskClient(string name, ShimDurableTaskClientOptions options, ILogger? logger = null)
+    : DurableTaskClient(name)
 {
     // Polling parameters for WaitForInstanceStartAsync. PollingInterval matches the historical fixed
     // 1-second polling cadence and is used, unjittered, for every steady-state delay -- so long-run
@@ -46,10 +49,11 @@ class ShimDurableTaskClient(string name, ShimDurableTaskClientOptions options) :
     /// </summary>
     /// <param name="name">The name of this client.</param>
     /// <param name="options">The client options.</param>
+    /// <param name="logger">The logger.</param>
     [ActivatorUtilitiesConstructor]
     public ShimDurableTaskClient(
-        string name, IOptionsMonitor<ShimDurableTaskClientOptions> options)
-        : this(name, Check.NotNull(options).Get(name))
+        string name, IOptionsMonitor<ShimDurableTaskClientOptions> options, ILogger<ShimDurableTaskClient>? logger = null)
+        : this(name, Check.NotNull(options).Get(name), logger)
     {
     }
 
@@ -71,7 +75,7 @@ class ShimDurableTaskClient(string name, ShimDurableTaskClientOptions options) :
                         "The configured IOrchestrationServiceClient does not support entities.");
                 }
 
-                this.entities = new(this.Name, this.options);
+                this.entities = new(this.Name, this.options, logger);
             }
 
             return this.entities;

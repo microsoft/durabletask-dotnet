@@ -27,20 +27,21 @@ public class EntityInstanceIdTests
     }
 
     [Fact]
-    public void Ctor_ExceedsMaxLength_Throws()
+    public void Ctor_ExceedsMaxLength_DoesNotThrow()
     {
         string longName = new string('a', 50);
         string longKey = new string('b', 51);
-        Assert.Throws<ArgumentException>(() => new EntityInstanceId(longName, longKey));
+        var entityId = new EntityInstanceId(longName, longKey);
+        Assert.Equal($"@{longName}@{longKey}", entityId.ToString());
     }
 
     [Fact]
-    public void Ctor_EqualsMaxLength_Succeeds()
+    public void FromString_ExceedsMaxLength_Parses()
     {
-        string longName = new string('a', 49);
-        string longKey = new string('b', 49);
-        var entityId = new EntityInstanceId(longName, longKey);
-        Assert.Equal($"@{longName}@{longKey}", entityId.ToString());
+        string longKey = new string('a', 100);
+        var entityId = EntityInstanceId.FromString($"@entity@{longKey}");
+        Assert.Equal("entity", entityId.Name);
+        Assert.Equal(longKey, entityId.Key);
     }
 
     [Fact]
@@ -57,6 +58,5 @@ public class EntityInstanceIdTests
         Assert.Throws<ArgumentException>(() => EntityInstanceId.FromString("invalid"));
         Assert.Throws<ArgumentException>(() => EntityInstanceId.FromString("@entitykey1"));
         Assert.Throws<ArgumentException>(() => EntityInstanceId.FromString("@@key1"));
-        Assert.Throws<ArgumentException>(() => EntityInstanceId.FromString($"@entity@{new string('a', 100)}"));
     }
 }

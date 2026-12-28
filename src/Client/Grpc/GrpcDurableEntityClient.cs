@@ -66,6 +66,8 @@ class GrpcDurableEntityClient : DurableEntityClient
             request.ParentTraceContext.TraceState = activity.TraceStateString;
         }
 
+        this.logger.WarnIfEntityInstanceIdTooLong(request.InstanceId);
+
         // TODO this.logger.LogSomething
         try
         {

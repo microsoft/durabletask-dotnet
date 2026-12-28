@@ -191,7 +191,6 @@ public class DefaultScheduledTaskClientTests
         this.entityClient
             .Setup(x => x.GetEntityAsync<ScheduleState>(
                 It.Is<EntityInstanceId>(id => id.Name == entityInstanceId.Name && id.Key == entityInstanceId.Key),
-                true,
                 default))
             .ReturnsAsync((EntityMetadata<ScheduleState>?)null);
 

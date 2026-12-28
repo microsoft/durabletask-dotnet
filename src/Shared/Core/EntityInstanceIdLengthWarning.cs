@@ -6,19 +6,19 @@ using Microsoft.Extensions.Logging;
 namespace Microsoft.DurableTask;
 
 /// <summary>
-/// Warns when an entity instance ID exceeds the maximum length supported by some backends.
+/// Warns when an entity instance ID is longer than some backends store without truncation.
 /// </summary>
 static class EntityInstanceIdLengthWarning
 {
     /// <summary>
-    /// The maximum entity instance ID length supported by all backends.
+    /// The instance ID length beyond which some backends truncate IDs.
     /// </summary>
     public const int MaxLength = 100;
 
     static readonly string TooLongMessage =
-        $"Entity instance ID '{{EntityInstanceId}}' is {{Length}} characters long, which exceeds the maximum supported length of "
-        + $"{MaxLength} characters. Some backends (for example, the Durable Task Scheduler) truncate instance IDs to "
-        + $"{MaxLength} characters, so entity IDs that share the same first {MaxLength} characters may collide.";
+        $"Entity instance ID '{{EntityInstanceId}}' is {{Length}} characters long. Some backends (for example, the "
+        + $"Durable Task Scheduler) truncate instance IDs to {MaxLength} characters, so entity IDs that share the same "
+        + $"first {MaxLength} characters may collide.";
 
     static readonly Action<ILogger, string, int, Exception?> LogTooLong = LoggerMessage.Define<string, int>(
         LogLevel.Warning, new EventId(90, "EntityInstanceIdTooLong"), TooLongMessage);

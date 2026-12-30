@@ -165,21 +165,33 @@ public class DefaultExportHistoryJobClientTests
             .Where(ex => ex.JobId == this.jobId);
     }
 
-    [Fact]
-    public async Task CreateAsync_WithValidOptions_CreatesJob()
+    [Theory]
+    [InlineData(null, "legacy/../orders/")]
+    [InlineData(false, "legacy/./orders/")]
+    [InlineData(true, null)]
+    [InlineData(true, "")]
+    [InlineData(true, "orders/2026/v1.2/.folder/%2Efile/")]
+    public async Task CreateAsync_WithAllowedDestination_PreservesResolvedNames(bool? rejectRelativePathSegments, string? prefix)
     {
         // Arrange
+        if (rejectRelativePathSegments is bool enabled)
+        {
+            this.storageOptions.RejectRelativePathSegments = enabled;
+        }
+
         var options = new ExportJobCreationOptions(
             ExportMode.Batch,
-            DateTimeOffset.UtcNow.AddDays(-1),
-            DateTimeOffset.UtcNow,
-            new ExportDestination("container"));
+            DateTimeOffset.UnixEpoch,
+            DateTimeOffset.UnixEpoch.AddDays(1),
+            new ExportDestination("archive") { Prefix = prefix },
+            this.jobId);
         string instanceId = "test-instance";
+        List<ExportJobOperationRequest> requests = new();
 
         this.durableTaskClient
             .Setup(c => c.ScheduleNewOrchestrationInstanceAsync(
                 It.Is<TaskName>(n => n.Name == nameof(ExecuteExportJobOperationOrchestrator)),
-                It.IsAny<ExportJobOperationRequest>(),
+                Capture.In(requests),
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(instanceId);
 
@@ -194,16 +206,38 @@ public class DefaultExportHistoryJobClientTests
         await this.client.CreateAsync(options);
 
         // Assert
-        this.durableTaskClient.Verify(
-            c => c.ScheduleNewOrchestrationInstanceAsync(
-                It.Is<TaskName>(n => n.Name == nameof(ExecuteExportJobOperationOrchestrator)),
-                It.IsAny<ExportJobOperationRequest>(),
-                It.IsAny<CancellationToken>()),
-            Times.Once);
+        var submitted = Assert.IsType<ExportJobCreationOptions>(Assert.Single(requests).Input);
+        submitted.Destination!.Container.Should().Be("archive");
+        submitted.Destination.Prefix.Should().Be(prefix ?? $"batch-{this.jobId}/");
 
         this.durableTaskClient.Verify(
             c => c.WaitForInstanceCompletionAsync(instanceId, true, It.IsAny<CancellationToken>()),
             Times.Once);
+    }
+
+    [Theory]
+    [InlineData("archive", "orders/./2026/", null, "prefix")]
+    [InlineData("archive", null, "orders/%2e.", "prefix")]
+    [InlineData(@"exports\..\archive", null, null, "container")]
+    public async Task CreateAsync_WithRelativeSegmentAndClientOptIn_RejectsBeforeScheduling(
+        string container, string? prefix, string? defaultPrefix, string parameterName)
+    {
+        // Arrange
+        this.storageOptions.RejectRelativePathSegments = true;
+        this.storageOptions.Prefix = defaultPrefix;
+        var options = new ExportJobCreationOptions(
+            ExportMode.Continuous,
+            DateTimeOffset.UnixEpoch,
+            null,
+            new ExportDestination(container) { Prefix = prefix },
+            this.jobId);
+
+        // Act
+        Func<Task> act = () => this.client.CreateAsync(options);
+
+        // Assert
+        await act.Should().ThrowAsync<ArgumentException>().WithParameterName(parameterName);
+        this.durableTaskClient.VerifyNoOtherCalls();
     }
 
     [Fact]

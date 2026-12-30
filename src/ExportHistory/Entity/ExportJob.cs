@@ -3,6 +3,7 @@
 
 using Microsoft.DurableTask.Entities;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Microsoft.DurableTask.ExportHistory;
 
@@ -10,7 +11,8 @@ namespace Microsoft.DurableTask.ExportHistory;
 /// Durable entity that manages a history export job: lifecycle, configuration, and progress.
 /// </summary>
 /// <param name="logger">The logger instance.</param>
-class ExportJob(ILogger<ExportJob> logger) : TaskEntity<ExportJobState>
+/// <param name="storageOptions">The worker's export storage settings.</param>
+class ExportJob(ILogger<ExportJob> logger, IOptions<ExportHistoryStorageOptions> storageOptions) : TaskEntity<ExportJobState>
 {
     /// <summary>
     /// Creates a new export job from creation options.
@@ -18,6 +20,7 @@ class ExportJob(ILogger<ExportJob> logger) : TaskEntity<ExportJobState>
     /// <param name="context">The entity context.</param>
     /// <param name="creationOptions">The export job creation options.</param>
     /// <exception cref="ArgumentNullException">Thrown when creationOptions is null.</exception>
+    /// <exception cref="ArgumentException">Thrown when the worker rejects the export destination.</exception>
     /// <exception cref="InvalidOperationException">Thrown when invalid state transition is attempted or export job already exists.</exception>
     public void Create(TaskEntityContext context, ExportJobCreationOptions creationOptions)
     {
@@ -37,7 +40,8 @@ class ExportJob(ILogger<ExportJob> logger) : TaskEntity<ExportJobState>
             // Convert ExportJobCreationOptions to ExportJobConfiguration
             // Note: RuntimeStatus validation already done in ExportJobCreationOptions constructor
             // Note: Destination should be populated by the client before reaching here
-            Verify.NotNull(creationOptions.Destination, nameof(creationOptions.Destination));
+            ExportDestination destination = Verify.NotNull(creationOptions.Destination, nameof(creationOptions.Destination));
+            storageOptions.Value.ValidateDestination(destination.Container, destination.Prefix);
 
             ExportJobConfiguration config = new ExportJobConfiguration(
                 Mode: creationOptions.Mode,
@@ -45,7 +49,7 @@ class ExportJob(ILogger<ExportJob> logger) : TaskEntity<ExportJobState>
                     CompletedTimeFrom: creationOptions.CompletedTimeFrom,
                     CompletedTimeTo: creationOptions.CompletedTimeTo,
                     RuntimeStatus: creationOptions.RuntimeStatus),
-                Destination: creationOptions.Destination,
+                Destination: destination,
                 Format: creationOptions.Format,
                 MaxInstancesPerBatch: creationOptions.MaxInstancesPerBatch);
 

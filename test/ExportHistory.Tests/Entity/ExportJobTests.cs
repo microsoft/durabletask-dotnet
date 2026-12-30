@@ -3,6 +3,7 @@
 
 using Microsoft.DurableTask.Entities;
 using Microsoft.DurableTask.Entities.Tests;
+using Microsoft.Extensions.Options;
 using Moq;
 using Xunit;
 
@@ -12,11 +13,12 @@ public class ExportJobTests
 {
     readonly ExportJob exportJob;
     readonly TestLogger<ExportJob> logger;
+    readonly ExportHistoryStorageOptions storageOptions = new();
 
     public ExportJobTests()
     {
         this.logger = new TestLogger<ExportJob>();
-        this.exportJob = new ExportJob(this.logger);
+        this.exportJob = new ExportJob(this.logger, new OptionsWrapper<ExportHistoryStorageOptions>(this.storageOptions));
     }
 
     [Fact]
@@ -73,6 +75,28 @@ public class ExportJobTests
         jobState.Config!.Mode.Should().Be(ExportMode.Batch);
         jobState.CreatedAt.Should().NotBeNull();
         jobState.LastModifiedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Create_WithRelativeSegmentAndWorkerOptIn_RejectsBeforeStartingJob()
+    {
+        // Arrange
+        this.storageOptions.RejectRelativePathSegments = true;
+        var options = new ExportJobCreationOptions(
+            ExportMode.Continuous,
+            DateTimeOffset.UnixEpoch,
+            null,
+            new ExportDestination("archive") { Prefix = "../orders/" },
+            jobId: "test-job");
+        var operation = new TestEntityOperation(nameof(ExportJob.Create), options);
+
+        // Act
+        Func<Task> act = () => this.exportJob.RunAsync(operation).AsTask();
+
+        // Assert
+        await act.Should().ThrowAsync<ArgumentException>().WithParameterName("prefix");
+        operation.State.HasState.Should().BeFalse();
+        Mock.Get(operation.Context).VerifyNoOtherCalls();
     }
 
     [Fact]

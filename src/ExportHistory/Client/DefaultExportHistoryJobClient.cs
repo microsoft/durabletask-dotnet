@@ -36,6 +36,7 @@ public sealed class DefaultExportHistoryJobClient(
             // If destination is not provided, construct it from storage options
             string prefix = options.Destination?.Prefix ?? this.storageOptions.Prefix ?? defaultPrefix;
             string container = options.Destination?.Container ?? this.storageOptions.ContainerName;
+            this.storageOptions.ValidateDestination(container, prefix);
 
             ExportDestination destination = new ExportDestination(container)
             {

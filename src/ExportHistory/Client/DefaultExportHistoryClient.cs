@@ -32,7 +32,7 @@ public sealed class DefaultExportHistoryClient(
             // Create export job client instance
             ExportHistoryJobClient exportHistoryJobClient = this.GetJobClient(options.JobId);
 
-            // Create the export job using the client (validation already done in constructor)
+            // The job client resolves and validates the destination before scheduling.
             await exportHistoryJobClient.CreateAsync(options, cancellation);
 
             // Return the job client

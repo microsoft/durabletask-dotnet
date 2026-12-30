@@ -43,6 +43,10 @@ public class ExportInstanceHistoryActivity(
 
         try
         {
+            string container = input.Destination.Container;
+            string? prefix = input.Destination.Prefix;
+            this.storageOptions.ValidateDestination(container, prefix);
+
             this.logger.LogInformation("Starting export for instance {InstanceId}", instanceId);
 
             // Get instance metadata with inputs and outputs
@@ -90,16 +94,16 @@ public class ExportInstanceHistoryActivity(
             string blobFileName = GenerateBlobFileName(completedTimestamp, instanceId, input.Format);
 
             // Build blob path with prefix if provided
-            string blobPath = string.IsNullOrEmpty(input.Destination.Prefix)
+            string blobPath = string.IsNullOrEmpty(prefix)
                 ? blobFileName
-                : $"{input.Destination.Prefix.TrimEnd('/')}/{blobFileName}";
+                : $"{prefix.TrimEnd('/')}/{blobFileName}";
 
             // Serialize history events to JSON
             string jsonContent = SerializeInstanceData(historyEvents, input.Format);
 
             // Upload to blob storage
             await this.UploadToBlobStorageAsync(
-                input.Destination.Container,
+                container,
                 blobPath,
                 jsonContent,
                 input.Format,

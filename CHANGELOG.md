@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `ExportHistoryStorageOptions.RejectRelativePathSegments` (disabled by default) to reject standalone `.` and `..` segments in history export container names and blob prefixes.
 - Recover the Azure Durable Task Scheduler worker stream when work-item abandonment cannot be confirmed. Other gRPC backends that release deliveries on disconnect can opt in with `ReconnectOnUnconfirmedAbandonment` ([#850](https://github.com/microsoft/durabletask-dotnet/issues/850)).
 - Isolate incoming payload hydration failures to the failed delivery, preserving the shared work-item stream and unrelated in-flight work ([#825](https://github.com/microsoft/durabletask-dotnet/issues/825)).
 - Avoid allocating outcome-observation continuations for already-successful gRPC client responses while preserving transport-failure tracking and channel recreation.

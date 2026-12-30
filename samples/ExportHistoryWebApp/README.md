@@ -103,11 +103,17 @@ Exported history is written to Azure Blob Storage:
   - Default: `.jsonl.gz` (JSON Lines, gzip-compressed)
   - Optional: `.json` (if configured via `format`)
 
-If a prefix is configured, the blob path becomes:
-
-- `{prefix}/{hash}.{ext}`
+The job's `prefix` (when supplied with a `container` override) takes precedence over `EXPORT_HISTORY_PREFIX`. If neither is set, the client uses `{mode}-{jobId}/` (for example, `batch-orders/`). An empty prefix writes directly to the container. Both `orders/2026` and `orders/2026/` produce `orders/2026/{hash}.{ext}`.
 
 Repeated exports target the same blob name, but destination policies can make the effects non-idempotent: with blob versioning enabled, repeated writes can create additional versions and storage costs; an applicable immutability policy can prevent an overwrite and fail the export. Choose a destination policy compatible with retries, boundary duplicates, and migration re-exports, and do not interpret a stable blob name as a guarantee of exactly-once writes.
+
+### Reject relative path segments (opt-in)
+
+Set `options.RejectRelativePathSegments = true;` in the `clientBuilder.UseExportHistory` callback in `Program.cs`. This sample shares `ExportHistoryStorageOptions` between the client and worker. If hosted separately, enable it on each worker as well. Jobs cannot override the worker's setting.
+
+When enabled, the client and worker reject a resolved container or prefix containing a whole `.` or `..` segment. The check decodes percent escapes once and treats both `/` and `\` as separators, without rewriting the stored names. Per-job container overrides and prefixes such as `orders/2026/`, `v1.2/` and `.folder/` still work.
+
+The default is `false` in this release, preserving existing behavior. The plan is to enable it by default in the next major release. Review existing destinations before opting in: the worker also checks queued exports before accessing Blob Storage. An invalid destination fails the export rather than redirecting it.
 
 ## Using the included HTTP file
 
